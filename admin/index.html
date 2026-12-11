@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex">
+  <title>Nuclear Admin</title>
+  <link rel="stylesheet" href="./dashboard.css">
+  <script type="module" src="./dashboard.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="brand-icon" aria-hidden="true">N</span><span>Nuclear <span class="brand-admin">Admin</span></span></div>
+      <div class="header-actions" id="header-actions" hidden>
+        <button class="button" id="refresh" type="button">Refresh</button>
+        <button class="button button-subtle" id="logout" type="button">Sign out</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <p id="loading" class="notice" role="status">Checking your session…</p>
+    <section id="access" class="access panel" hidden aria-labelledby="access-title">
+      <h1 id="access-title">Admin sign-in</h1>
+      <p class="secondary">Use your approved Nuclear account to view growth and listening activity.</p>
+      <form id="login">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="username" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button class="button button-primary" id="sign-in" type="submit">Sign in</button>
+      </form>
+      <p class="error" id="login-error" role="alert" hidden></p>
+      <p class="switch-link"><button class="link-button" id="show-forgot" type="button">Forgot your password?</button></p>
+
+      <form id="forgot-request" hidden>
+        <label for="forgot-email">Email</label>
+        <input id="forgot-email" name="email" type="email" autocomplete="username" required>
+        <button class="button button-primary" id="send-code" type="submit">Send reset code</button>
+        <p class="secondary">If that's an approved admin account, we'll email a 6-digit code.</p>
+      </form>
+
+      <form id="forgot-reset" hidden>
+        <label for="reset-code">Code</label>
+        <input id="reset-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+        <label for="reset-password">New password</label>
+        <input id="reset-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+        <button class="button button-primary" id="do-reset" type="submit">Reset password</button>
+      </form>
+
+      <p class="error" id="forgot-error" role="alert" hidden></p>
+      <p class="notice" id="forgot-success" role="status" hidden></p>
+      <p class="switch-link" id="back-to-login-wrap" hidden><button class="link-button" id="back-to-login" type="button">Back to sign in</button></p>
+    </section>
+
+    <div id="dashboard" hidden>
+      <div class="page-heading">
+        <div>
+          <h1>Growth overview</h1>
+          <p class="secondary">Account growth, active users and listening activity.</p>
+        </div>
+        <p class="updated" id="updated" aria-live="polite"></p>
+      </div>
+      <p class="notice error" id="dashboard-error" role="alert" hidden></p>
+
+      <dl class="headline">
+        <div class="panel stat"><dt>Registered users</dt><dd id="total"></dd><p id="verified"></p></div>
+        <div class="panel stat"><dt>Active users</dt><dd id="active-today"></dd><p>Today</p></div>
+        <div class="panel stat"><dt>Avg. listening per listener</dt><dd id="listening-average"></dd><p>Last 30 days</p></div>
+        <div class="panel stat"><dt>Listening parties</dt><dd id="active-rooms"></dd><p>Active now</p></div>
+      </dl>
+
+      <div class="two-columns">
+        <section class="panel block" aria-labelledby="signup-title">
+          <div class="section-heading"><h2 id="signup-title">New users</h2><span>Calendar periods · UTC</span></div>
+          <dl class="periods">
+            <div><dt>Today</dt><dd id="new-today"></dd></div>
+            <div><dt>This week</dt><dd id="new-week"></dd></div>
+            <div><dt>This month</dt><dd id="new-month"></dd></div>
+            <div><dt>This year</dt><dd id="new-year"></dd></div>
+          </dl>
+        </section>
+        <section class="panel block" aria-labelledby="engagement-title">
+          <div class="section-heading"><h2 id="engagement-title">Active audience</h2><span>Unique accounts</span></div>
+          <dl class="periods">
+            <div><dt>Today</dt><dd id="engaged-today"></dd></div>
+            <div><dt>Last 7 days</dt><dd id="engaged-week"></dd></div>
+            <div><dt>Last 30 days</dt><dd id="engaged-month"></dd></div>
+            <div><dt>Daily / monthly</dt><dd id="stickiness"></dd></div>
+          </dl>
+        </section>
+      </div>
+
+      <section class="panel block chart-panel" aria-labelledby="trend-title">
+        <div class="section-heading chart-heading">
+          <div><h2 id="trend-title">Daily trends</h2><p class="secondary">Last 30 days · UTC</p></div>
+          <div class="segments" role="group" aria-label="Trend metric">
+            <button class="segment" id="show-signups" type="button" aria-pressed="true">Signups</button>
+            <button class="segment" id="show-active" type="button" aria-pressed="false">Active users</button>
+          </div>
+        </div>
+        <p class="chart-detail" id="chart-detail" aria-live="polite"></p>
+        <div class="chart" id="chart" aria-label="Daily counts"></div>
+        <div class="chart-dates"><span id="first-date"></span><span id="last-date"></span></div>
+        <p class="secondary chart-note" id="activity-note"></p>
+      </section>
+
+      <div class="two-columns">
+        <section class="panel block" aria-labelledby="listening-title">
+          <div class="section-heading"><h2 id="listening-title">Listening</h2><span>Last 30 days</span></div>
+          <dl class="details">
+            <div><dt>Total listening time</dt><dd id="listening-total"></dd></div>
+            <div><dt>Unique listeners</dt><dd id="listeners"></dd></div>
+            <div><dt>Listening sessions</dt><dd id="sessions"></dd></div>
+            <div><dt>Average session</dt><dd id="session-average"></dd></div>
+            <div><dt>Sessions with delayed uploads</dt><dd id="delayed-sessions"></dd></div>
+          </dl>
+        </section>
+        <section class="panel block" aria-labelledby="live-title">
+          <div class="section-heading"><h2 id="live-title">Sync server</h2><span class="live"><span aria-hidden="true"></span>Live snapshot</span></div>
+          <dl class="details">
+            <div><dt>Open sockets</dt><dd id="connections"></dd></div>
+            <div><dt>Connected accounts</dt><dd id="connected"></dd></div>
+            <div><dt>Active rooms</dt><dd id="rooms"></dd></div>
+            <div><dt>Server uptime</dt><dd id="uptime"></dd></div>
+          </dl>
+          <p class="secondary footnote">Socket counts cover the listening-party server.</p>
+        </section>
+      </div>
+
+      <section class="panel block" aria-labelledby="recent-title">
+        <div class="section-heading"><h2 id="recent-title">Recent sessions</h2><span>UTC</span></div>
+        <p id="sessions-empty" class="secondary" hidden>Sessions appear here after the app uploads listening activity.</p>
+        <div class="table-scroll" id="session-table">
+          <table>
+            <thead><tr><th scope="col">Started</th><th scope="col">Ended</th><th scope="col">Listening time</th><th scope="col">Upload</th></tr></thead>
+            <tbody id="recent-sessions"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

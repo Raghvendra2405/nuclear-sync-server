@@ -64,6 +64,10 @@ class Room {
   }
 
   play(): void {
+    // Nothing to play with an empty queue — without this guard, isPlaying
+    // could end up true with no current track (e.g. right after the last
+    // queued track was removed, or before anything was ever added).
+    if (this.queue.length === 0) {return;}
     this.settlePosition();
     this.isPlaying = true;
   }
@@ -74,6 +78,12 @@ class Room {
   }
 
   seek(positionMs: number): void {
+    // Nothing to seek within on an empty queue — without this guard, a seek
+    // here sets a stale positionMs that then gets inherited by whatever
+    // track is added next (currentIndex is already 0, so the new track
+    // lands exactly on it), reporting playback partway into a track that
+    // was never actually playing.
+    if (this.queue.length === 0) {return;}
     this.settlePosition();
     this.positionMs = Math.max(0, positionMs);
   }
@@ -86,14 +96,37 @@ class Room {
   }
 
   addToQueue(track: TrackMeta, addedBy: string): void {
+    // Belt-and-suspenders alongside the seek() guard above: adding the
+    // first track to an empty queue should always start it fresh at 0,
+    // regardless of what stale positionMs might otherwise be sitting
+    // around from before the queue was last emptied.
+    if (this.queue.length === 0) {
+      this.positionMs = 0;
+      this.positionAtMs = Date.now();
+    }
     this.queue.push({ track, addedBy });
   }
 
   removeFromQueue(index: number): void {
     if (index < 0 || index >= this.queue.length) {return;}
     this.queue.splice(index, 1);
-    if (index < this.currentIndex) {this.currentIndex--;}
-    else if (index === this.currentIndex) {this.settlePosition(), (this.positionMs = 0);}
+    if (index < this.currentIndex) {
+      this.currentIndex--;
+    } else if (index === this.currentIndex) {
+      this.settlePosition();
+      this.positionMs = 0;
+    }
+    // currentIndex pointed at a now-removed slot (e.g. the last item in the
+    // queue) and needs clamping back into range — otherwise it's left
+    // pointing past the end of the array. An empty queue has nothing to
+    // play, so stop playback entirely rather than leaving isPlaying true
+    // with no current track.
+    if (this.queue.length === 0) {
+      this.currentIndex = 0;
+      this.isPlaying = false;
+    } else if (this.currentIndex >= this.queue.length) {
+      this.currentIndex = this.queue.length - 1;
+    }
   }
 
   reorderQueue(from: number, to: number): void {

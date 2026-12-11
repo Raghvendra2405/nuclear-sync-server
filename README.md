@@ -26,12 +26,21 @@ Two things live here now:
    listens on the same port/server.
 
 `node smoketest.mjs` runs a two-client round-trip test (login, room
-creation/join, queue add, play) against a running dev server and prints what
-each client sees. It needs a verified test account to exist already — create
-one via `curl -X POST .../auth/register` first (see inline comments in the
-script for the exact flow, including how to grab the OTP without reading a
-real inbox: temporarily add a `console.log` in `sendOtpEmail`, as instructed
-inline there).
+creation/join, queue add, play) against a running dev server, checking that
+each of the first client's actions actually reaches the second one, and
+exits non-zero if any check fails. It needs a verified test account to
+exist already — create one via `curl -X POST .../auth/register` first (see
+inline comments in the script for the exact flow, including how to grab the
+OTP without reading a real inbox: temporarily add a `console.log` in
+`sendOtpEmail`, as instructed inline there). Run it with:
+
+```
+SMOKETEST_EMAIL=you@example.com SMOKETEST_PASSWORD=yourpassword node smoketest.mjs
+```
+
+The second client reuses the same account by default (the server allows
+multiple sockets per user); set `SMOKETEST_EMAIL_2`/`SMOKETEST_PASSWORD_2`
+to use a distinct one instead.
 
 ### Required `.env` keys
 
@@ -41,6 +50,14 @@ SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
 SMTP_USER=<gmail address>
 SMTP_PASS=<gmail app password, not your real password>
+# false for port 587/25 (STARTTLS); true for port 465 (implicit TLS). Must
+# match the port above — secure=true on 587 or secure=false on 465 will fail
+# to connect.
+SMTP_SECURE=false
+# Optional: defaults to SMTP_USER if unset. Shown with a display name
+# ("Nuclear" by default, override with MAIL_FROM_NAME) rather than a bare
+# address — helps avoid the spam folder.
+MAIL_FROM=<address OTP/reset emails are sent from>
 OTP_VALIDATION_TOKEN_SECRET=<random hex — signs the short-lived OTP-verification token>
 OTP_VALIDATION_TOKEN_EXPIRE_IN=10m
 AUTH_TOKEN_SECRET=<a different random hex — signs the long-lived login session token>
@@ -70,6 +87,27 @@ tolerance) before being discarded. Users, by contrast, persist in
 `users.db` (SQLite, gitignored, created on first run) — back this up if you
 care about not losing accounts on a redeploy.
 
+## Admin dashboard
+
+The browser dashboard is served at `/admin/` on the same host as this server.
+Set `ADMIN_EMAILS` to a comma-separated list of existing verified Nuclear
+accounts, then restart the server. Sign in with one of those accounts.
+An empty allowlist grants access to zero accounts.
+
+For a local test, open `http://localhost:8787/admin/`. In production, set
+`NODE_ENV=production` and `HOST=127.0.0.1` behind a TLS reverse proxy on the
+same machine. The proxy must set `X-Forwarded-Proto: https` and the mobile app
+must use the same service with a `wss://` URL in `EXPO_PUBLIC_SYNC_SERVER_URL`.
+Deploy the updated mobile build to start collecting activity. Use `npm ci`
+and `npm run build` for the server and include the `admin/` directory when
+deploying the compiled server.
+
+- Signups use existing account records and UTC calendar periods. The week starts Monday.
+- Active users are unique verified accounts that opened the app or played audio in the period. Listening totals and averages use the last 30 UTC calendar days, including today. Average listening per listener divides total playback time by unique listeners in this period.
+- A listening session continues across track changes and starts again after five minutes without playback. The app stores durations and timestamps in a local SQLite queue and retries uploads while the app is open or playing. Uploads sent five minutes or more after playback ended are labeled delayed.
+- A delayed upload uses the original playback date. Retried and out-of-order uploads of the same session segment only update a previously recorded duration when the new cumulative duration is higher. A session that crosses UTC midnight is allocated to both days and counted as one session in the 30-day period.
+- Playback and app activity are available from the first upload by an updated app. The dashboard uses aggregate account counts and anonymous recent session timing. Reports contain no played track metadata or account contact information.
+
 ## Deploying to EC2
 
 Plain Node.js process, not a container — same spirit as the old
@@ -79,7 +117,9 @@ no cookies/PO-token setup.
 1. **Launch/reuse an EC2 instance.** A `t2.micro`/`t3.micro` free-tier
    instance is overkill for this — it's relaying small JSON messages and
    running a handful of bcrypt hashes per login, not serving media.
-2. **Install Node.js 20+** on the instance.
+2. **Install Node.js 22+** on the instance — `better-sqlite3`'s locked
+   version (see `package-lock.json`) requires it; Node 20 will fail to
+   install or load the native module.
 3. **Copy this folder to the instance** (`scp -r nuclear-sync-server
    ec2-user@<ip>:~/`, or `git clone` if pushed to a repo — `.env` and
    `*.db` are gitignored, so copy `.env` over separately, e.g. `scp .env
@@ -87,11 +127,26 @@ no cookies/PO-token setup.
 4. **Build and run:**
    ```
    cd nuclear-sync-server
-   npm install --omit=dev
+   npm ci
    npm run build
+   npm prune --omit=dev
    node dist/server.js
    ```
-5. **Keep it running** across reboots/crashes — a minimal systemd unit:
+   `npm run build` invokes `tsc`, which is a devDependency — installing
+   with `--omit=dev` before building leaves it missing and the build fails.
+   `npm ci` installs everything (needed to build), then `npm prune
+   --omit=dev` drops the dev-only packages afterward so the deployed
+   `node_modules` stays lean.
+5. **Put a TLS reverse proxy in front before this is reachable from
+   anywhere.** Without it, every password and session token this server
+   issues crosses the network as plaintext `ws://`/`http://` — fine for
+   `localhost`, not acceptable the moment a security group lets the public
+   internet reach it. Set `HOST=127.0.0.1` in `.env` so the app only
+   listens on loopback (never directly reachable), then put a domain +
+   Let's Encrypt cert behind a reverse proxy (Caddy, same pattern as the
+   old backend's deploy) on port 443, forwarding to `127.0.0.1:8787` and
+   setting `X-Forwarded-Proto: https`. Do this before step 7, not after.
+6. **Keep it running** across reboots/crashes — a minimal systemd unit:
    ```ini
    [Unit]
    Description=nuclear-sync-server
@@ -109,21 +164,19 @@ no cookies/PO-token setup.
    ```
    Save as `/etc/systemd/system/nuclear-sync.service`, then
    `sudo systemctl enable --now nuclear-sync`.
-6. **Open the port** in the instance's security group: inbound TCP 8787 (or
-   whatever `PORT` you set) from `0.0.0.0/0`. No IP rotation needed — unlike
-   the YouTube-extraction backend, this server isn't the thing YouTube could
-   rate-limit, so a single stable IP is fine indefinitely.
-7. **Strongly consider TLS (`wss://`/`https://`) before relying on this for
-   real accounts** — right now it's plain `ws://`/`http://`, which means
-   passwords and session tokens cross the network unencrypted. Fine for
-   local dev; a real risk once this handles real users' passwords over the
-   public internet. A domain + Let's Encrypt cert behind a reverse proxy
-   (Caddy, same pattern as the old backend's deploy) is the standard fix —
-   worth doing before telling friends to actually create accounts on this.
+7. **Open only the proxy's port** in the instance's security group: inbound
+   TCP 443 (and 80 too, if using Let's Encrypt's HTTP-01 challenge) from
+   `0.0.0.0/0`. Do **not** open 8787 — with `HOST=127.0.0.1` from step 5 it
+   isn't reachable externally anyway, and it should stay that way; every
+   connection must go through the TLS proxy. No IP rotation needed beyond
+   that — unlike the YouTube-extraction backend, this server isn't the
+   thing YouTube could rate-limit, so a single stable IP is fine
+   indefinitely.
 8. **Point the mobile app at it:** set `EXPO_PUBLIC_SYNC_SERVER_URL` to
-   `ws://<instance-ip>:8787` (or `wss://your-domain` once TLS is set up).
-   Also remove the mobile app's `network_security_config.xml` cleartext
-   allowance for `localhost`/`10.0.2.2` once pointed at a real `wss://`
-   server — it exists only to unblock local dev testing against plain
-   `ws://localhost`, and should shrink back to nothing (HTTPS-only) once
-   there's a real TLS endpoint to point at instead.
+   `wss://your-domain` (never the bare instance IP/port — that path is
+   plaintext and, per step 7, shouldn't even be reachable). Also remove the
+   mobile app's `network_security_config.xml` cleartext allowance for
+   `localhost`/`10.0.2.2` once pointed at this real `wss://` server — it
+   exists only to unblock local dev testing against plain `ws://localhost`,
+   and should shrink back to nothing (HTTPS-only) now that there's a real
+   TLS endpoint to point at instead.
