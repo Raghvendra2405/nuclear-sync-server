@@ -230,6 +230,9 @@ The updated app requests session version 2 when logging in or completing an OTP
 flow. These sessions use a 15-minute access token and a rotating refresh token
 with a 30-day absolute lifetime. The server stores only hashes of refresh tokens.
 Logout revokes the device session and closes its listening-party sockets.
+The updated app's Signed-in devices setting lists its managed sessions and can
+revoke other devices. Only sessions belonging to the authenticated account are
+visible or revocable. Device labels contain the platform and sign-in time.
 Existing accounts' bcrypt hashes migrate to Node's native asynchronous scrypt
 on successful password authentication. The old application can continue using
 its existing session format during the upgrade. Set `REQUIRE_SESSION_V2=true`

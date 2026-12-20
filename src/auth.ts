@@ -12,6 +12,7 @@ import {
   getSession,
   getSessionByHash,
   getSessionByPreviousHash,
+  getDeviceSessions,
   getPendingOtp,
   getUserByEmail,
   getUserById,
@@ -20,6 +21,7 @@ import {
   insertUnverifiedUser,
   markUserVerified,
   revokeSession,
+  revokeDeviceSession,
   rotateSession,
   setPendingOtp,
   updateUnverifiedUser,
@@ -208,11 +210,12 @@ function issueAccessToken(user: UserRow, sessionId: string): string {
     { algorithm: 'HS256', expiresIn: ACCESS_TOKEN_SECONDS });
 }
 
-function sessionResponse(user: UserRow, sessionVersion: unknown) {
+function sessionResponse(user: UserRow, sessionVersion: unknown, device: unknown) {
   const profile = { id: user.id, username: user.username, email: user.email };
   if (sessionVersion !== 2 && !REQUIRE_SESSION_V2) {return { token: issueSessionToken(user), user: profile };}
   const refreshToken = randomBytes(32).toString('base64url');
-  const sessionId = createSession(user, refreshHash(refreshToken), Date.now() + SESSION_TTL_MS);
+  const deviceLabel = typeof device === 'string' && ['Android', 'iOS', 'Web'].includes(device) ? device : 'Mobile device';
+  const sessionId = createSession(user, refreshHash(refreshToken), Date.now() + SESSION_TTL_MS, deviceLabel);
   return { token: issueAccessToken(user, sessionId), refreshToken, expiresIn: ACCESS_TOKEN_SECONDS, user: profile };
 }
 
@@ -424,7 +427,7 @@ authRouter.post('/verify-otp', async (req: Request, res: Response) => {
     return;
   }
 
-  res.json(sessionResponse(user, req.body.sessionVersion));
+  res.json(sessionResponse(user, req.body.sessionVersion, req.body.device));
 });
 
 authRouter.post('/forgot-password', async (req: Request, res: Response) => {
@@ -526,7 +529,7 @@ authRouter.post('/reset-password', async (req: Request, res: Response) => {
   // and any WebSocket that authenticated at connect time — would keep
   // working until they separately expire or reconnect.
   notifySessionRevoked(updatedUser.id);
-  res.json(sessionResponse(updatedUser, req.body.sessionVersion));
+  res.json(sessionResponse(updatedUser, req.body.sessionVersion, req.body.device));
 });
 
 authRouter.post('/login', async (req: Request, res: Response) => {
@@ -546,7 +549,7 @@ authRouter.post('/login', async (req: Request, res: Response) => {
     return;
   }
   resetLoginLimit(email);
-  res.json(sessionResponse(user, req.body.sessionVersion));
+  res.json(sessionResponse(user, req.body.sessionVersion, req.body.device));
 });
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
@@ -567,7 +570,8 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     res.status(401).json({ error: 'Session expired — log in again.' });
     return;
   }
-  (req as Request & { userId: string }).userId = session.userId;
+  (req as Request & { userId: string; authSession: VerifiedSession }).userId = session.userId;
+  (req as Request & { authSession: VerifiedSession }).authSession = session;
   next();
 }
 
@@ -659,5 +663,21 @@ authRouter.post('/logout', (req, res) => {
     revokeSession(sessionId);
     notifySessionRevoked(userId, sessionId);
   }
+  res.sendStatus(204);
+});
+
+authRouter.get('/sessions', requireAuth, (req, res) => {
+  const session = (req as Request & { authSession: VerifiedSession }).authSession;
+  if (!session.sessionId) {res.status(409).json({ error: 'Sign in again to manage devices.' }); return;}
+  res.json({ sessions: getDeviceSessions(session.userId).map((device) => ({ ...device, current: device.id === session.sessionId })) });
+});
+
+authRouter.post('/sessions/:id/revoke', requireAuth, (req, res) => {
+  const session = (req as Request & { authSession: VerifiedSession }).authSession;
+  if (!session.sessionId) {res.status(409).json({ error: 'Sign in again to manage devices.' }); return;}
+  const id = req.params.id;
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{24}$/.test(id)) {res.sendStatus(400); return;}
+  if (!revokeDeviceSession(session.userId, id)) {res.sendStatus(404); return;}
+  notifySessionRevoked(session.userId, id);
   res.sendStatus(204);
 });

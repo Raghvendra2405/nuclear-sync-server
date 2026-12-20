@@ -67,6 +67,8 @@ db.exec(`
     refresh_hash TEXT NOT NULL UNIQUE,
     previous_refresh_hash TEXT,
     rotated_at INTEGER,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    device_label TEXT NOT NULL DEFAULT 'Mobile device',
     expires_at INTEGER NOT NULL,
     password_changed_at INTEGER NOT NULL
   );
@@ -82,6 +84,12 @@ db.exec(`
 const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
 if (!sessionColumns.some((column) => column.name === 'previous_refresh_hash')) {db.exec('ALTER TABLE sessions ADD COLUMN previous_refresh_hash TEXT');}
 if (!sessionColumns.some((column) => column.name === 'rotated_at')) {db.exec('ALTER TABLE sessions ADD COLUMN rotated_at INTEGER');}
+if (!sessionColumns.some((column) => column.name === 'created_at')) {
+  db.exec('ALTER TABLE sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0');
+  const legacySessionLifetime = 30 * 24 * 60 * 60_000;
+  db.prepare('UPDATE sessions SET created_at = MAX(0, expires_at - ?) WHERE created_at = 0').run(legacySessionLifetime);
+}
+if (!sessionColumns.some((column) => column.name === 'device_label')) {db.exec("ALTER TABLE sessions ADD COLUMN device_label TEXT NOT NULL DEFAULT 'Mobile device'");}
 db.exec('CREATE INDEX IF NOT EXISTS sessions_previous_hash ON sessions(previous_refresh_hash)');
 
 export type UserRow = {
@@ -119,18 +127,25 @@ const sessionByPreviousHash = db.prepare('SELECT * FROM sessions WHERE previous_
 export const getSession = (id: string): SessionRow | undefined => sessionById.get(id) as SessionRow | undefined;
 export const getSessionByHash = (hash: string): SessionRow | undefined => sessionByHash.get(hash) as SessionRow | undefined;
 export const getSessionByPreviousHash = (hash: string): SessionRow | undefined => sessionByPreviousHash.get(hash) as SessionRow | undefined;
-export const createSession = db.transaction((user: UserRow, hash: string, expiresAt: number): string => {
+export const createSession = db.transaction((user: UserRow, hash: string, expiresAt: number, deviceLabel = 'Mobile device'): string => {
   const id = randomBytes(18).toString('base64url');
   db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?').run(user.id, Date.now());
   db.prepare('DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE user_id = ? ORDER BY expires_at DESC LIMIT -1 OFFSET 19)').run(user.id);
-  db.prepare('INSERT INTO sessions (id, user_id, refresh_hash, expires_at, password_changed_at) VALUES (?, ?, ?, ?, ?)')
-    .run(id, user.id, hash, expiresAt, user.password_changed_at);
+  db.prepare('INSERT INTO sessions (id, user_id, refresh_hash, expires_at, password_changed_at, created_at, device_label) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, user.id, hash, expiresAt, user.password_changed_at, Date.now(), deviceLabel);
   return id;
 });
 export const rotateSession = (id: string, oldHash: string, newHash: string): boolean =>
   db.prepare('UPDATE sessions SET previous_refresh_hash = refresh_hash, refresh_hash = ?, rotated_at = ? WHERE id = ? AND refresh_hash = ? AND expires_at > ?')
     .run(newHash, Date.now(), id, oldHash, Date.now()).changes === 1;
 export const revokeSession = (id: string): void => { db.prepare('DELETE FROM sessions WHERE id = ?').run(id); };
+export type DeviceSession = { id: string; deviceLabel: string; createdAt: number; lastActiveAt: number; expiresAt: number };
+const activeDeviceSessions = db.prepare<[string, number], DeviceSession>(`SELECT id, device_label AS deviceLabel,
+  created_at AS createdAt, COALESCE(rotated_at, created_at) AS lastActiveAt, expires_at AS expiresAt
+  FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY lastActiveAt DESC`);
+export const getDeviceSessions = (userId: string): DeviceSession[] => activeDeviceSessions.all(userId, Date.now());
+export const revokeDeviceSession = (userId: string, id: string): boolean =>
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND id = ?').run(userId, id).changes === 1;
 export function cleanExpiredData(now = Date.now()): void {
   db.prepare('DELETE FROM pending_otps WHERE expires_at <= ?').run(now);
   db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);

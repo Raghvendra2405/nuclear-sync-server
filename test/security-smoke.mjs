@@ -84,12 +84,21 @@ function receive(socket) {
 function send(socket, message) {socket.send(JSON.stringify(message));}
 
 try {
+  const legacyDb = new Database(databasePath);
+  const legacyCreatedAt = Date.now() - 1000;
+  const legacyHash = bcrypt.hashSync('Test-password-123', 10);
+  legacyDb.exec(`CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`);
+  legacyDb.exec(`CREATE TABLE pending_otps (email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, expires_at INTEGER NOT NULL)`);
+  legacyDb.prepare('INSERT INTO users VALUES (?, ?, ?, ?, 1, ?)').run('test-host', 'Test Host', 'host@example.test', legacyHash, legacyCreatedAt);
+  legacyDb.close();
   await start();
   const db = new Database(databasePath);
   const hash = bcrypt.hashSync('Test-password-123', 10);
   const insert = db.prepare('INSERT INTO users (id, username, email, password_hash, verified, created_at, password_changed_at) VALUES (?, ?, ?, ?, 1, ?, ?)');
   const now = Date.now();
-  insert.run('test-host', 'Test Host', 'host@example.test', hash, now, now);
+  assert.equal(db.prepare('SELECT password_changed_at FROM users WHERE id = ?').get('test-host').password_changed_at, legacyCreatedAt);
+  console.log('PASS: migration preserves existing verified accounts');
   insert.run('test-guest', 'Test Guest', 'guest@example.test', hash, now, now);
   insert.run('test-admin', 'Test Admin', 'admin@example.test', hash, now, now);
   insert.run('test-otp', 'Test OTP', 'otp@example.test', hash, now, now);
@@ -102,6 +111,16 @@ try {
   assert.equal((await post('/auth/verify-otp', { otpToken: otp('current-challenge'), code: '123456' })).status, 200);
   assert.equal((await post('/auth/verify-otp', { otpToken: otp('current-challenge'), code: '123456' })).status, 400);
   console.log('PASS: OTP request binding and single-use verified signup');
+
+  const beforeReset = await login('otp@example.test', 2);
+  db.prepare('INSERT INTO pending_otps(email,purpose,code_hash,challenge_id,expires_at) VALUES (?, ?, ?, ?, ?)')
+    .run('otp@example.test', 'reset', codeHash, 'reset-challenge', now + 60_000);
+  const resetToken = jwt.sign({ email: 'otp@example.test', purpose: 'reset', challenge: 'reset-challenge' }, env.OTP_VALIDATION_TOKEN_SECRET, { expiresIn: '1m' });
+  const reset = await post('/auth/reset-password', { otpToken: resetToken, code: '123456', newPassword: 'Replacement-password-123', sessionVersion: 2 });
+  assert.equal(reset.status, 200);
+  assert.equal((await fetch(base + '/auth/me', { headers: { Authorization: `Bearer ${beforeReset.token}` } })).status, 401);
+  assert.equal((await post('/auth/reset-password', { otpToken: resetToken, code: '123456', newPassword: 'Another-password-123' })).status, 400);
+  console.log('PASS: password-reset transaction invalidates previous sessions');
 
   const counter = Buffer.alloc(8);
   counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
@@ -124,6 +143,21 @@ try {
   db.close();
   const guest = await login('guest@example.test');
   assert.equal(guest.refreshToken, undefined);
+  const otherDevice = await login('host@example.test', 2);
+  const guestDevice = await login('guest@example.test', 2);
+  const devicesResponse = await fetch(base + '/auth/sessions', { headers: { Authorization: `Bearer ${host.token}` } });
+  assert.equal(devicesResponse.status, 200);
+  const devices = (await devicesResponse.json()).sessions;
+  assert.equal(devices.length, 2);
+  assert.equal(devices.filter((device) => device.current).length, 1);
+  const otherId = devices.find((device) => !device.current).id;
+  assert.equal((await post(`/auth/sessions/${otherId}/revoke`, {}, guestDevice.token)).status, 404);
+  const remoteSocket = await connect(otherDevice.token);
+  const remoteClosed = once(remoteSocket, 'close');
+  assert.equal((await post(`/auth/sessions/${otherId}/revoke`, {}, host.token)).status, 204);
+  assert.equal((await remoteClosed)[0], 4001);
+  assert.equal((await fetch(base + '/auth/me', { headers: { Authorization: `Bearer ${otherDevice.token}` } })).status, 401);
+  console.log('PASS: device session listing, ownership checks and remote sign-out');
   const refreshedResponse = await post('/auth/refresh', { refreshToken: host.refreshToken });
   assert.equal(refreshedResponse.status, 200);
   const refreshed = await refreshedResponse.json();
