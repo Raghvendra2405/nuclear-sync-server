@@ -22,14 +22,28 @@ const transport = nodemailer.createTransport({
   // requireTLS makes that a loud connection error instead of a silent
   // downgrade. Irrelevant (and harmless) when secure is already true.
   requireTLS: !SMTP_SECURE,
+  pool: true,
+  maxConnections: 2,
+  maxMessages: 100,
+  connectionTimeout: 10_000,
+  greetingTimeout: 10_000,
+  socketTimeout: 20_000,
   auth: {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
   },
 });
 
+let pendingEmails = 0;
+async function deliver(message: Parameters<typeof transport.sendMail>[0]): Promise<void> {
+  if (pendingEmails >= 30) {throw new Error('Email delivery queue is full');}
+  pendingEmails++;
+  try { await transport.sendMail(message); }
+  finally { pendingEmails--; }
+}
+
 export async function sendOtpEmail(to: string, code: string): Promise<void> {
-  await transport.sendMail({
+  await deliver({
     from: MAIL_FROM,
     replyTo: MAIL_FROM_ADDRESS,
     to,
@@ -40,7 +54,7 @@ export async function sendOtpEmail(to: string, code: string): Promise<void> {
 }
 
 export async function sendPasswordResetEmail(to: string, code: string): Promise<void> {
-  await transport.sendMail({
+  await deliver({
     from: MAIL_FROM,
     replyTo: MAIL_FROM_ADDRESS,
     to,

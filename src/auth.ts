@@ -1,5 +1,4 @@
-import { createHmac, randomInt } from 'node:crypto';
-import bcrypt from 'bcryptjs';
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { Router } from 'express';
 import jwt from 'jsonwebtoken';
@@ -8,6 +7,11 @@ import { nanoid } from 'nanoid';
 import {
   claimPendingOtp,
   clearPendingOtp,
+  createSession,
+  db,
+  getSession,
+  getSessionByHash,
+  getSessionByPreviousHash,
   getPendingOtp,
   getUserByEmail,
   getUserById,
@@ -15,30 +19,31 @@ import {
   incrementOtpAttempts,
   insertUnverifiedUser,
   markUserVerified,
+  revokeSession,
+  rotateSession,
   setPendingOtp,
   updateUnverifiedUser,
   updateUserPassword,
+  upgradePasswordHash,
   type UserRow,
 } from './db.js';
 import { sendOtpEmail, sendPasswordResetEmail } from './mailer.js';
-import { createRateLimiter } from './rateLimit.js';
+import { createRateLimiter, enforceLimit, requestIp } from './rateLimit.js';
+import { dummyPasswordHash, hashPassword, verifyPassword } from './passwords.js';
+import { adminRequiresMfa } from './adminMfa.js';
 
 const MAX_OTP_ATTEMPTS = 5;
 
-// A real pending-code comparison costs one bcrypt.compare (~tens of ms); the
-// "no pending code for this email/purpose" branch used to skip straight to
-// a response, so an attacker could tell the two cases apart purely by
-// response latency — the same kind of account-existence oracle fixed
-// elsewhere via identical response bodies, resurfacing through timing
-// instead of text. Comparing against this fixed dummy hash on that branch
-// keeps its cost in the same ballpark regardless of which case it is.
-const DUMMY_OTP_HASH = bcrypt.hashSync('otp-timing-padding', 10);
+// Keep expired and missing-code checks on the same keyed-hash path.
+const DUMMY_OTP_HASH = `otp$${randomBytes(16).toString('hex')}$${randomBytes(32).toString('hex')}`;
 
 const AUTH_LOGIN_WINDOW_MS = 10 * 60 * 1000;
 // /auth/login and /analytics/login check the same password hash
 // (authenticateUser), so a limiter on only one of them is trivially
 // bypassed by brute-forcing through the other door instead.
-const authLoginLimiter = createRateLimiter(AUTH_LOGIN_WINDOW_MS, 10);
+const authLoginLimiter = createRateLimiter(AUTH_LOGIN_WINDOW_MS, 40);
+const accountLoginLimiter = createRateLimiter(AUTH_LOGIN_WINDOW_MS, 12, 10_000);
+const publicAuthLimiter = createRateLimiter(60_000, 35, 10_000);
 
 // Caps how often a code can be (re)requested for a given email. Without
 // this, the per-code attempt limit above is trivially bypassed: request a
@@ -46,23 +51,11 @@ const authLoginLimiter = createRateLimiter(AUTH_LOGIN_WINDOW_MS, 10);
 // for more guesses.
 const OTP_REQUEST_WINDOW_MS = 10 * 60 * 1000;
 const MAX_OTP_REQUESTS_PER_WINDOW = 3;
-const otpRequestCounts = new Map<string, { count: number; expiresAt: number }>();
+const otpRequestLimiter = createRateLimiter(OTP_REQUEST_WINDOW_MS, MAX_OTP_REQUESTS_PER_WINDOW, 10_000);
+const otpIpLimiter = createRateLimiter(OTP_REQUEST_WINDOW_MS, 12, 10_000);
 
 function otpRequestAllowed(email: string): boolean {
-  const now = Date.now();
-  const key = email.toLowerCase();
-  let entry = otpRequestCounts.get(key);
-  if (!entry || entry.expiresAt <= now) {
-    if (otpRequestCounts.size >= 10_000) {
-      for (const [k, v] of otpRequestCounts) {
-        if (v.expiresAt <= now) {otpRequestCounts.delete(k);}
-      }
-    }
-    entry = { count: 0, expiresAt: now + OTP_REQUEST_WINDOW_MS };
-    otpRequestCounts.set(key, entry);
-  }
-  entry.count++;
-  return entry.count <= MAX_OTP_REQUESTS_PER_WINDOW;
+  return otpRequestLimiter.check(email.trim().toLowerCase()).allowed;
 }
 
 // bcrypt only hashes the first 72 bytes of its input and silently ignores
@@ -78,12 +71,41 @@ const OTP_EXPIRES_IN = process.env.OTP_VALIDATION_TOKEN_EXPIRE_IN ?? '10m';
 const AUTH_SECRET = process.env.AUTH_TOKEN_SECRET!;
 const AUTH_EXPIRES_IN = process.env.AUTH_TOKEN_EXPIRE_IN ?? '30d';
 const OTP_TTL_MS = 10 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
+const ACCESS_TOKEN_SECONDS = 15 * 60;
+const REFRESH_RETRY_GRACE_MS = 30_000;
+const REQUIRE_SESSION_V2 = process.env.REQUIRE_SESSION_V2 === 'true';
+const SOCKET_TICKET_TTL = 30_000;
+const socketTickets = new Map<string, { token: string; expiresAt: number }>();
 const adminEmails = new Set(
   (process.env.ADMIN_EMAILS ?? '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean),
 );
 
 if (!OTP_SECRET || !AUTH_SECRET) {
   throw new Error('OTP_VALIDATION_TOKEN_SECRET and AUTH_TOKEN_SECRET must be set (see .env)');
+}
+if (process.env.NODE_ENV === 'production' && (OTP_SECRET === AUTH_SECRET || OTP_SECRET.length < 32 || AUTH_SECRET.length < 32)) {
+  throw new Error('Production token secrets must be distinct and at least 32 characters long.');
+}
+
+function otpHash(code: string, salt = randomBytes(16).toString('hex')): string {
+  const digest = createHmac('sha256', OTP_SECRET).update(`${salt}:${code}`).digest('hex');
+  return `otp$${salt}$${digest}`;
+}
+
+async function verifyOtpHash(code: string, stored: string): Promise<boolean> {
+  if (!stored.startsWith('otp$')) {return verifyPassword(code, stored);}
+  const [, salt, digest] = stored.split('$');
+  if (!salt || !digest || !/^[a-f0-9]{64}$/.test(digest)) {return false;}
+  return timingSafeEqual(Buffer.from(otpHash(code, salt).split('$')[2], 'hex'), Buffer.from(digest, 'hex'));
+}
+
+export function checkLoginLimit(req: Request, res: Response, email: string): boolean {
+  return enforceLimit(res, authLoginLimiter.check(requestIp(req))) &&
+    enforceLimit(res, accountLoginLimiter.check(email.trim().toLowerCase()));
+}
+export function resetLoginLimit(email: string): void {
+  accountLoginLimiter.reset(email.trim().toLowerCase());
 }
 
 export function isAdminUser(user: UserRow): boolean {
@@ -92,6 +114,9 @@ export function isAdminUser(user: UserRow): boolean {
 
 const adminSecret = createHmac('sha256', AUTH_SECRET).update('nuclear-analytics-v1').digest();
 export const ADMIN_SESSION_SECONDS = 2 * 60 * 60;
+const insertAdminSession = db.prepare('INSERT INTO admin_sessions(id, user_id, expires_at) VALUES (?, ?, ?)');
+const findAdminSession = db.prepare<[string], { user_id: string; expires_at: number }>('SELECT user_id, expires_at FROM admin_sessions WHERE id = ?');
+const removeAdminSession = db.prepare('DELETE FROM admin_sessions WHERE id = ?');
 
 // Embedding password_changed_at in the token (and rejecting any token whose
 // value doesn't match the user's current one) means a password reset
@@ -99,8 +124,11 @@ export const ADMIN_SESSION_SECONDS = 2 * 60 * 60;
 // literally expired — otherwise a stolen/old admin or session token keeps
 // working for its full lifetime regardless of password changes.
 export function issueAdminToken(user: UserRow): string {
-  return jwt.sign({ sub: user.id, pwdAt: user.password_changed_at }, adminSecret, {
+  const id = randomBytes(18).toString('base64url');
+  insertAdminSession.run(id, user.id, Date.now() + ADMIN_SESSION_SECONDS * 1000);
+  return jwt.sign({ sub: user.id, pwdAt: user.password_changed_at, mfa: adminRequiresMfa(user) }, adminSecret, {
     algorithm: 'HS256',
+    jwtid: id,
     expiresIn: ADMIN_SESSION_SECONDS,
   });
 }
@@ -130,18 +158,34 @@ function tokenMatchesCurrentPassword(user: UserRow, pwdAt: number | undefined): 
 export function verifyAdminToken(token: string): string | null {
   try {
     const payload = jwt.verify(token, adminSecret, { algorithms: ['HS256'] });
-    if (typeof payload !== 'object' || typeof payload.sub !== 'string') {return null;}
+    if (typeof payload !== 'object' || typeof payload.sub !== 'string' || typeof payload.jti !== 'string') {return null;}
+    const session = findAdminSession.get(payload.jti);
+    if (!session || session.user_id !== payload.sub || session.expires_at <= Date.now()) {return null;}
     const user = getUserById(payload.sub);
-    if (!user || !tokenMatchesCurrentPassword(user, payload.pwdAt)) {return null;}
+    if (!user || !tokenMatchesCurrentPassword(user, payload.pwdAt) || (adminRequiresMfa(user) && payload.mfa !== true)) {return null;}
     return payload.sub;
   } catch {
     return null;
   }
 }
 
+export function revokeAdminToken(token: string): void {
+  try {
+    const payload = jwt.verify(token, adminSecret, { algorithms: ['HS256'] });
+    if (typeof payload === 'object' && typeof payload.jti === 'string') {removeAdminSession.run(payload.jti);}
+  } catch { /* An invalid or expired cookie has no active session. */ }
+}
+
 export async function authenticateUser(email: string, password: string): Promise<UserRow | undefined> {
-  const user = getUserByEmail(email.toLowerCase());
-  return user && await bcrypt.compare(password, user.password_hash) ? user : undefined;
+  if (passwordTooLong(password)) {return undefined;}
+  const user = getUserByEmail(email.trim().toLowerCase());
+  const matches = await verifyPassword(password, user?.password_hash ?? dummyPasswordHash);
+  if (!user || !matches) {return undefined;}
+  if (user.password_hash.startsWith('$2')) {
+    upgradePasswordHash(user, await hashPassword(password));
+  }
+  const current = getUserById(user.id);
+  return current?.password_changed_at === user.password_changed_at ? current : undefined;
 }
 
 // crypto.randomInt is a CSPRNG; Math.random() is not and its output can be
@@ -157,17 +201,32 @@ function issueSessionToken(user: UserRow): string {
   );
 }
 
+function refreshHash(token: string): string { return createHash('sha256').update(token).digest('hex'); }
+
+function issueAccessToken(user: UserRow, sessionId: string): string {
+  return jwt.sign({ sub: user.id, pwdAt: user.password_changed_at, sid: sessionId }, AUTH_SECRET,
+    { algorithm: 'HS256', expiresIn: ACCESS_TOKEN_SECONDS });
+}
+
+function sessionResponse(user: UserRow, sessionVersion: unknown) {
+  const profile = { id: user.id, username: user.username, email: user.email };
+  if (sessionVersion !== 2 && !REQUIRE_SESSION_V2) {return { token: issueSessionToken(user), user: profile };}
+  const refreshToken = randomBytes(32).toString('base64url');
+  const sessionId = createSession(user, refreshHash(refreshToken), Date.now() + SESSION_TTL_MS);
+  return { token: issueAccessToken(user, sessionId), refreshToken, expiresIn: ACCESS_TOKEN_SECONDS, user: profile };
+}
+
 // Lets server.ts close any already-open WebSocket for a user as soon as
 // their password changes — the auth check on those sockets only ran once at
 // connect time, so without this they'd stay authenticated under the old
 // password until the client happens to reconnect.
-type SessionRevokedListener = (userId: string) => void;
+type SessionRevokedListener = (userId: string, sessionId?: string) => void;
 const sessionRevokedListeners: SessionRevokedListener[] = [];
 export function onSessionRevoked(listener: SessionRevokedListener): void {
   sessionRevokedListeners.push(listener);
 }
-function notifySessionRevoked(userId: string): void {
-  for (const listener of sessionRevokedListeners) {listener(userId);}
+function notifySessionRevoked(userId: string, sessionId?: string): void {
+  for (const listener of sessionRevokedListeners) {listener(userId, sessionId);}
 }
 
 // onBeforeCommit (if given) runs synchronously, immediately before
@@ -181,11 +240,14 @@ function notifySessionRevoked(userId: string): void {
 // signup attempt's code could activate a different attempt's credentials.
 async function sendRegistrationOtp(email: string, onBeforeCommit?: () => void): Promise<string> {
   const code = randomOtp();
-  const codeHash = await bcrypt.hash(code, 10);
-  onBeforeCommit?.();
-  setPendingOtp(email, codeHash, Date.now() + OTP_TTL_MS, 'register');
+  const codeHash = otpHash(code);
+  const challenge = randomBytes(18).toString('base64url');
+  db.transaction(() => {
+    onBeforeCommit?.();
+    setPendingOtp(email, codeHash, Date.now() + OTP_TTL_MS, 'register', challenge);
+  })();
   await sendOtpEmail(email, code);
-  return jwt.sign({ email, purpose: 'register' }, OTP_SECRET, {
+  return jwt.sign({ email, purpose: 'register', challenge }, OTP_SECRET, {
     expiresIn: OTP_EXPIRES_IN,
   } as jwt.SignOptions);
 }
@@ -207,30 +269,37 @@ async function sendRegistrationOtp(email: string, onBeforeCommit?: () => void): 
 async function sendPasswordResetOtp(email: string): Promise<string> {
   const user = getUserByEmail(email);
   const code = randomOtp();
-  const codeHash = await bcrypt.hash(code, 10);
+  const codeHash = otpHash(code);
+  const challenge = randomBytes(18).toString('base64url');
   if (user?.verified) {
-    setPendingOtp(email, codeHash, Date.now() + OTP_TTL_MS, 'reset');
+    setPendingOtp(email, codeHash, Date.now() + OTP_TTL_MS, 'reset', challenge);
     sendPasswordResetEmail(email, code).catch((err) => {
       console.error('Failed to send password reset email', err);
     });
   }
-  return jwt.sign({ email, purpose: 'reset' }, OTP_SECRET, {
+  return jwt.sign({ email, purpose: 'reset', challenge }, OTP_SECRET, {
     expiresIn: OTP_EXPIRES_IN,
   } as jwt.SignOptions);
 }
 
 export const authRouter = Router();
+authRouter.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  if (enforceLimit(res, publicAuthLimiter.check(requestIp(req)))) {next();}
+});
 
 authRouter.post('/register', async (req: Request, res: Response) => {
   const { username, email, password } = req.body ?? {};
   if (
-    typeof username !== 'string' || username.trim().length < 3 ||
-    typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+    typeof username !== 'string' || username.trim().length < 3 || username.length > 64 || /[\x00-\x1f\x7f]/.test(username) ||
+    typeof email !== 'string' || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
     typeof password !== 'string' || password.length < 8 || passwordTooLong(password)
   ) {
     res.status(400).json({ error: `Enter a username (3+ chars), a valid email, and a password between 8 and ${MAX_PASSWORD_BYTES} bytes.` });
     return;
   }
+
+  if (!enforceLimit(res, otpIpLimiter.check(requestIp(req))) || !enforceLimit(res, otpRequestLimiter.check(email.toLowerCase()))) {return;}
 
   const existingByEmail = getUserByEmail(email.toLowerCase());
   if (existingByEmail?.verified) {
@@ -244,9 +313,11 @@ authRouter.post('/register', async (req: Request, res: Response) => {
   }
 
   try {
-    const passwordHash = await bcrypt.hash(password, 10);
+    const passwordHash = await hashPassword(password);
     const otpToken = await sendRegistrationOtp(email.toLowerCase(), () => {
-      if (!existingByEmail) {
+      const current = getUserByEmail(email.toLowerCase());
+      if (current?.verified) {throw new Error('Account already exists');}
+      if (!current) {
         insertUnverifiedUser(nanoid(), username, email.toLowerCase(), passwordHash);
       } else {
         // Retrying a never-verified signup: replace the first attempt's
@@ -264,8 +335,10 @@ authRouter.post('/register', async (req: Request, res: Response) => {
 
 authRouter.post('/resend-otp', async (req: Request, res: Response) => {
   const { otpToken } = req.body ?? {};
+  if (!enforceLimit(res, otpIpLimiter.check(requestIp(req)))) {return;}
   try {
-    const payload = jwt.verify(otpToken, OTP_SECRET) as { email: string; purpose?: string };
+    const payload = jwt.verify(otpToken, OTP_SECRET, { algorithms: ['HS256'] }) as { email: string; purpose?: string };
+    if (typeof payload.email !== 'string' || (payload.purpose !== 'reset' && payload.purpose !== 'register')) {throw new Error('Invalid OTP token');}
     if (!otpRequestAllowed(payload.email)) {
       res.status(429).json({ error: 'Too many requests — try again later.' });
       return;
@@ -293,30 +366,31 @@ authRouter.post('/resend-otp', async (req: Request, res: Response) => {
 
 authRouter.post('/verify-otp', async (req: Request, res: Response) => {
   const { otpToken, code } = req.body ?? {};
-  if (typeof otpToken !== 'string' || typeof code !== 'string') {
+  if (typeof otpToken !== 'string' || typeof code !== 'string' || !/^\d{6}$/.test(code)) {
     res.status(400).json({ error: 'Missing verification code.' });
     return;
   }
 
   let email: string;
   let purpose: string | undefined;
+  let challenge: string | undefined;
   try {
-    ({ email, purpose } = jwt.verify(otpToken, OTP_SECRET) as { email: string; purpose?: string });
+    ({ email, purpose, challenge } = jwt.verify(otpToken, OTP_SECRET, { algorithms: ['HS256'] }) as { email: string; purpose?: string; challenge?: string });
   } catch {
     res.status(400).json({ error: 'That verification session expired — start over.' });
     return;
   }
-  if (purpose !== 'register') {
+  if (purpose !== 'register' || typeof email !== 'string') {
     res.status(400).json({ error: 'That verification session expired — start over.' });
     return;
   }
 
   const pending = getPendingOtp(email, 'register');
-  if (!pending || pending.expires_at < Date.now()) {
+  if (!pending || pending.expires_at < Date.now() || pending.challenge_id !== (challenge ?? null)) {
     // Burn roughly the same time a real comparison would take (see
     // DUMMY_OTP_HASH) so this branch isn't distinguishable from "wrong
     // code" by response latency.
-    await bcrypt.compare(code, DUMMY_OTP_HASH);
+    await verifyOtpHash(code, DUMMY_OTP_HASH);
     res.status(400).json({ error: 'That code expired — request a new one.' });
     return;
   }
@@ -330,7 +404,7 @@ authRouter.post('/verify-otp', async (req: Request, res: Response) => {
     return;
   }
 
-  const matches = await bcrypt.compare(code, pending.code_hash);
+  const matches = await verifyOtpHash(code, pending.code_hash);
   if (!matches) {
     res.status(400).json({ error: 'Incorrect code.' });
     return;
@@ -339,27 +413,29 @@ authRouter.post('/verify-otp', async (req: Request, res: Response) => {
   // Atomic single-use claim: if a concurrent request already consumed this
   // code (or it was replaced by a resend) between our read and here, this
   // fails and we must not proceed.
-  if (!claimPendingOtp(email, 'register', pending.code_hash)) {
+  const user = db.transaction(() => {
+    const current = getUserByEmail(email);
+    if (!current || current.verified || !claimPendingOtp(email, 'register', pending.code_hash)) {return undefined;}
+    markUserVerified(email);
+    return getUserByEmail(email);
+  })();
+  if (!user) {
     res.status(400).json({ error: 'That code expired — request a new one.' });
     return;
   }
 
-  markUserVerified(email);
-  const user = getUserByEmail(email)!;
-  res.json({
-    token: issueSessionToken(user),
-    user: { id: user.id, username: user.username, email: user.email },
-  });
+  res.json(sessionResponse(user, req.body.sessionVersion));
 });
 
 authRouter.post('/forgot-password', async (req: Request, res: Response) => {
   const { email } = req.body ?? {};
-  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  if (typeof email !== 'string' || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     res.status(400).json({ error: 'Enter a valid email.' });
     return;
   }
   // Checked for every email uniformly, before knowing whether the account
   // exists — so the rate limit itself can't become a new existence oracle.
+  if (!enforceLimit(res, otpIpLimiter.check(requestIp(req)))) {return;}
   if (!otpRequestAllowed(email)) {
     res.status(429).json({ error: 'Too many requests — try again later.' });
     return;
@@ -375,7 +451,7 @@ authRouter.post('/forgot-password', async (req: Request, res: Response) => {
 authRouter.post('/reset-password', async (req: Request, res: Response) => {
   const { otpToken, code, newPassword } = req.body ?? {};
   if (
-    typeof otpToken !== 'string' || typeof code !== 'string' ||
+    typeof otpToken !== 'string' || typeof code !== 'string' || !/^\d{6}$/.test(code) ||
     typeof newPassword !== 'string' || newPassword.length < 8 || passwordTooLong(newPassword)
   ) {
     res.status(400).json({ error: `Enter the code and a new password (8-${MAX_PASSWORD_BYTES} bytes).` });
@@ -384,13 +460,14 @@ authRouter.post('/reset-password', async (req: Request, res: Response) => {
 
   let email: string;
   let purpose: string | undefined;
+  let challenge: string | undefined;
   try {
-    ({ email, purpose } = jwt.verify(otpToken, OTP_SECRET) as { email: string; purpose?: string });
+    ({ email, purpose, challenge } = jwt.verify(otpToken, OTP_SECRET, { algorithms: ['HS256'] }) as { email: string; purpose?: string; challenge?: string });
   } catch {
     res.status(400).json({ error: 'That reset session expired — start over.' });
     return;
   }
-  if (purpose !== 'reset') {
+  if (purpose !== 'reset' || typeof email !== 'string') {
     res.status(400).json({ error: 'That reset session expired — start over.' });
     return;
   }
@@ -405,12 +482,12 @@ authRouter.post('/reset-password', async (req: Request, res: Response) => {
   const invalidCode = () => res.status(400).json({ error: 'Incorrect or expired code.' });
 
   const pending = getPendingOtp(email, 'reset');
-  if (!pending || pending.expires_at < Date.now()) {
+  if (!pending || pending.expires_at < Date.now() || pending.challenge_id !== (challenge ?? null)) {
     // See /verify-otp: keeps this branch's latency close to the real
     // comparison path below, so response timing can't reveal whether a
     // pending reset code exists for this email (i.e. whether the account
     // exists and is verified).
-    await bcrypt.compare(code, DUMMY_OTP_HASH);
+    await verifyOtpHash(code, DUMMY_OTP_HASH);
     invalidCode();
     return;
   }
@@ -423,7 +500,7 @@ authRouter.post('/reset-password', async (req: Request, res: Response) => {
     return;
   }
 
-  const matches = await bcrypt.compare(code, pending.code_hash);
+  const matches = await verifyOtpHash(code, pending.code_hash);
   if (!matches) {
     invalidCode();
     return;
@@ -432,47 +509,33 @@ authRouter.post('/reset-password', async (req: Request, res: Response) => {
   // Atomic single-use claim — without this, two requests that both pass the
   // bcrypt.compare above (e.g. raced before either deleted the row) could
   // both go on to set a password from the same one-time code.
-  if (!claimPendingOtp(email, 'reset', pending.code_hash)) {
+  const passwordHash = await hashPassword(newPassword);
+  const updatedUser = db.transaction(() => {
+    const user = getUserByEmail(email);
+    if (!user?.verified || !claimPendingOtp(email, 'reset', pending.code_hash)) {return undefined;}
+    updateUserPassword(email, passwordHash);
+    return getUserByEmail(email);
+  })();
+  if (!updatedUser) {
     invalidCode();
     return;
   }
 
-  // No pending 'reset' row is ever created for a nonexistent account (see
-  // sendPasswordResetOtp), so this shouldn't normally happen — but fail the
-  // same generic way rather than assuming and throwing.
-  const user = getUserByEmail(email);
-  if (!user) {
-    invalidCode();
-    return;
-  }
-
-  const passwordHash = await bcrypt.hash(newPassword, 10);
-  updateUserPassword(email, passwordHash);
-  const updatedUser = getUserByEmail(email)!;
   // Changing the password hash doesn't touch tokens already issued under
   // the old one, so without this, previously issued mobile/admin tokens —
   // and any WebSocket that authenticated at connect time — would keep
   // working until they separately expire or reconnect.
   notifySessionRevoked(updatedUser.id);
-  res.json({
-    token: issueSessionToken(updatedUser),
-    user: { id: updatedUser.id, username: updatedUser.username, email: updatedUser.email },
-  });
+  res.json(sessionResponse(updatedUser, req.body.sessionVersion));
 });
 
 authRouter.post('/login', async (req: Request, res: Response) => {
   const { email, password } = req.body ?? {};
-  if (typeof email !== 'string' || typeof password !== 'string') {
+  if (typeof email !== 'string' || email.length > 254 || typeof password !== 'string' || passwordTooLong(password)) {
     res.status(400).json({ error: 'Enter your email and password.' });
     return;
   }
-  const key = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-  const limit = authLoginLimiter.check(key);
-  if (!limit.allowed) {
-    res.set('Retry-After', String(limit.retryAfterSeconds));
-    res.status(429).json({ error: 'Too many sign-in attempts. Try again in a few minutes.' });
-    return;
-  }
+  if (!checkLoginLimit(req, res, email)) {return;}
   const user = await authenticateUser(email, password);
   if (!user) {
     res.status(401).json({ error: 'Incorrect email or password.' });
@@ -482,11 +545,8 @@ authRouter.post('/login', async (req: Request, res: Response) => {
     res.status(403).json({ error: 'Verify your email before logging in.' });
     return;
   }
-  authLoginLimiter.reset(key);
-  res.json({
-    token: issueSessionToken(user),
-    user: { id: user.id, username: user.username, email: user.email },
-  });
+  resetLoginLimit(email);
+  res.json(sessionResponse(user, req.body.sessionVersion));
 });
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
@@ -496,21 +556,22 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     res.status(401).json({ error: 'Not authenticated.' });
     return;
   }
+  let session: VerifiedSession | null;
   try {
-    const payload = jwt.verify(token, AUTH_SECRET) as { sub: string; pwdAt?: number };
-    const user = getUserById(payload.sub);
-    if (!user || !tokenMatchesCurrentPassword(user, payload.pwdAt)) {
-      res.status(401).json({ error: 'Session expired — log in again.' });
-      return;
-    }
-    (req as Request & { userId: string }).userId = payload.sub;
-    next();
+    session = verifySessionToken(token);
   } catch {
-    res.status(401).json({ error: 'Session expired — log in again.' });
+    res.status(503).json({ error: 'Could not verify your session right now.' });
+    return;
   }
+  if (!session) {
+    res.status(401).json({ error: 'Session expired — log in again.' });
+    return;
+  }
+  (req as Request & { userId: string }).userId = session.userId;
+  next();
 }
 
-export type VerifiedSession = { userId: string; expiresAt: number };
+export type VerifiedSession = { userId: string; expiresAt: number; sessionId?: string };
 
 // Exported separately (not just via requireAuth) so the WebSocket handshake,
 // which has no Express req/res, can validate the same tokens. Also checks
@@ -521,14 +582,82 @@ export type VerifiedSession = { userId: string; expiresAt: number };
 // caller needs the expiry to periodically re-check long-lived connections
 // against it rather than trusting the connect-time check forever.
 export function verifySessionToken(token: string): VerifiedSession | null {
+  if (token.length > 4096) return null;
+  let payload: jwt.JwtPayload;
   try {
-    const payload = jwt.verify(token, AUTH_SECRET) as { sub: string; pwdAt?: number; exp?: number };
-    const user = getUserById(payload.sub);
-    if (!user || !tokenMatchesCurrentPassword(user, payload.pwdAt) || typeof payload.exp !== 'number') {
-      return null;
-    }
-    return { userId: payload.sub, expiresAt: payload.exp * 1000 };
+    const decoded = jwt.verify(token, AUTH_SECRET, { algorithms: ['HS256'] });
+    if (typeof decoded !== 'object') return null;
+    payload = decoded;
   } catch {
     return null;
   }
+  if (typeof payload.sub !== 'string' || typeof payload.exp !== 'number') return null;
+  const user = getUserById(payload.sub);
+  if (!user?.verified || !tokenMatchesCurrentPassword(user, payload.pwdAt)) return null;
+  if (payload.sid !== undefined) {
+    if (typeof payload.sid !== 'string') return null;
+    const session = getSession(payload.sid);
+    if (!session || session.user_id !== user.id || session.expires_at <= Date.now() ||
+        session.password_changed_at !== user.password_changed_at) return null;
+  }
+  if (REQUIRE_SESSION_V2 && payload.sid === undefined) return null;
+  return { userId: user.id, expiresAt: payload.exp * 1000, sessionId: payload.sid };
 }
+
+function pruneTickets(now = Date.now()): void {
+  for (const [ticket, entry] of socketTickets) {if (entry.expiresAt <= now) {socketTickets.delete(ticket);}}
+}
+setInterval(pruneTickets, SOCKET_TICKET_TTL).unref();
+
+export function consumeSocketTicket(ticket: string): VerifiedSession | null {
+  const entry = socketTickets.get(ticket);
+  socketTickets.delete(ticket);
+  return entry && entry.expiresAt > Date.now() ? verifySessionToken(entry.token) : null;
+}
+
+authRouter.post('/socket-ticket', requireAuth, (req, res) => {
+  pruneTickets();
+  if (socketTickets.size >= 3000) {res.status(503).json({ error: 'Connection capacity reached.' }); return;}
+  const ticket = randomBytes(32).toString('base64url');
+  socketTickets.set(ticket, { token: req.headers.authorization!.slice(7), expiresAt: Date.now() + SOCKET_TICKET_TTL });
+  res.json({ ticket });
+});
+
+authRouter.post('/refresh', (req, res) => {
+  const { refreshToken } = req.body ?? {};
+  if (typeof refreshToken !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(refreshToken)) {res.sendStatus(401); return;}
+  const oldHash = refreshHash(refreshToken);
+  const current = getSessionByHash(oldHash);
+  const session = current ?? getSessionByPreviousHash(oldHash);
+  const user = session && getUserById(session.user_id);
+  if (!session || !user?.verified || session.expires_at <= Date.now() || user.password_changed_at !== session.password_changed_at) {
+    res.status(401).json({ error: 'Session expired — log in again.' });
+    return;
+  }
+  const newToken = createHmac('sha256', AUTH_SECRET).update(`refresh-rotation:${refreshToken}`).digest('base64url');
+  if (current) {
+    if (!rotateSession(session.id, oldHash, refreshHash(newToken))) {res.sendStatus(401); return;}
+  } else if (!session.rotated_at || Date.now() - session.rotated_at > REFRESH_RETRY_GRACE_MS || session.refresh_hash !== refreshHash(newToken)) {
+    revokeSession(session.id);
+    notifySessionRevoked(user.id, session.id);
+    res.sendStatus(401);
+    return;
+  }
+  res.json({ token: issueAccessToken(user, session.id), refreshToken: newToken, expiresIn: ACCESS_TOKEN_SECONDS,
+    user: { id: user.id, username: user.username, email: user.email } });
+});
+
+authRouter.post('/logout', (req, res) => {
+  const { refreshToken } = req.body ?? {};
+  const stored = typeof refreshToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(refreshToken)
+    ? getSessionByHash(refreshHash(refreshToken)) ?? getSessionByPreviousHash(refreshHash(refreshToken)) : undefined;
+  const access = req.headers.authorization?.startsWith('Bearer ')
+    ? verifySessionToken(req.headers.authorization.slice(7)) : null;
+  const sessionId = stored?.id ?? access?.sessionId;
+  const userId = stored?.user_id ?? access?.userId;
+  if (sessionId && userId) {
+    revokeSession(sessionId);
+    notifySessionRevoked(userId, sessionId);
+  }
+  res.sendStatus(204);
+});

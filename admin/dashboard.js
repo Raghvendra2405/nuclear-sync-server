@@ -227,7 +227,7 @@ byId('login').addEventListener('submit', async (event) => {
   byId('sign-in').disabled = true;
   showMessage('login-error');
   try {
-    await request('login', { email: byId('email').value, password: byId('password').value });
+    await request('login', { email: byId('email').value, password: byId('password').value, code: byId('mfa-code').value.trim() });
     recoveryVersion++;
     byId('password').value = '';
     await refresh();

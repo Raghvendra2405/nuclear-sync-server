@@ -36,6 +36,7 @@ export type RoomMode =
 
 export type RoomState = {
   code: string;
+  revision?: number;
   members: Member[];
   queue: QueueItem[];
   currentIndex: number;
@@ -57,6 +58,7 @@ export type ClientMessage =
   | { type: 'create-room' }
   | { type: 'join-room'; code: string }
   | { type: 'leave-room' }
+  | { type: 'sync-room' }
   | { type: 'add-to-queue'; track: TrackMeta }
   | { type: 'remove-from-queue'; index: number }
   | { type: 'reorder-queue'; from: number; to: number }
@@ -69,10 +71,22 @@ export type ClientMessage =
   | { type: 'set-mode'; mode: RoomMode }
   | { type: 'ping'; clientTime: number };
 
+export type QueueChange =
+  | { type: 'add'; item: QueueItem }
+  | { type: 'remove'; index: number }
+  | { type: 'move'; from: number; to: number };
+
+export type RoomUpdate = Pick<RoomState, 'currentIndex' | 'isPlaying' | 'positionMs' | 'positionAtMs' | 'mode'> & {
+  code: string;
+  revision: number;
+  queueChange?: QueueChange;
+};
+
 export type ServerMessage =
   // isHost is computed per-connection (the authenticated account that
   // created the room), so it's sent directly to each socket rather than via
   // a single broadcast payload — same reason selfId is per-connection.
   | { type: 'room-state'; room: RoomState; selfId: string; isHost: boolean }
+  | { type: 'room-update'; update: RoomUpdate }
   | { type: 'error'; message: string }
   | { type: 'pong'; clientTime: number; serverTime: number };

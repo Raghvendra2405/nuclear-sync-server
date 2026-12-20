@@ -29,6 +29,8 @@
         <input id="email" name="email" type="email" autocomplete="username" required>
         <label for="password">Password</label>
         <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <label for="mfa-code">Authenticator code</label>
+        <input id="mfa-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}">
         <button class="button button-primary" id="sign-in" type="submit">Sign in</button>
       </form>
       <p class="error" id="login-error" role="alert" hidden></p>

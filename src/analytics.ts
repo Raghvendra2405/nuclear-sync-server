@@ -3,20 +3,26 @@ import { Router, type Request, type RequestHandler } from 'express';
 import {
   ADMIN_SESSION_SECONDS,
   authenticateUser,
+  checkLoginLimit,
   isAdminUser,
   issueAdminToken,
   requireAuth,
+  resetLoginLimit,
+  revokeAdminToken,
   verifyAdminToken,
 } from './auth.js';
 import { db, getUserById } from './db.js';
-import { createRateLimiter } from './rateLimit.js';
+import { createRateLimiter, enforceLimit } from './rateLimit.js';
+import { verifyAdminMfa } from './adminMfa.js';
 
 const DAY_MS = 86_400_000;
 const LATE_UPLOAD_MS = 5 * 60_000;
 const BATCH_LIMIT = 100;
 const ADMIN_COOKIE = 'nuclear_admin';
 const COOKIE_PATH = '/analytics';
-const LOGIN_WINDOW_MS = 10 * 60_000;
+const SEGMENT_RETENTION_DAYS = 180;
+const INGEST_LIMIT = createRateLimiter(60_000, 20, 10_000);
+const MAX_SESSIONS_PER_DAY = 500;
 
 type Segment = {
   sessionId: string;
@@ -46,6 +52,7 @@ db.exec(`
     PRIMARY KEY (day, user_id, session_id)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS analytics_segment_user ON analytics_segments (user_id);
+  CREATE INDEX IF NOT EXISTS analytics_segment_session ON analytics_segments (user_id, session_id, day);
   CREATE INDEX IF NOT EXISTS analytics_daily_user ON analytics_days (user_id);
   CREATE INDEX IF NOT EXISTS analytics_signup_date ON users (created_at);
 `);
@@ -64,14 +71,24 @@ const upsertSegment = db.prepare(`
 `);
 const addToDay = db.prepare(`
   INSERT INTO analytics_days (day, user_id, listening_ms) VALUES (?, ?, ?)
-  ON CONFLICT (day, user_id) DO UPDATE SET listening_ms = listening_ms + excluded.listening_ms
+  ON CONFLICT (day, user_id) DO UPDATE SET listening_ms = MIN(${DAY_MS}, listening_ms + excluded.listening_ms)
 `);
+const countDaySegments = db.prepare<[number, string], { count: number }>(
+  'SELECT COUNT(*) AS count FROM analytics_segments WHERE day = ? AND user_id = ?',
+);
+const cleanupSegments = db.prepare('DELETE FROM analytics_segments WHERE day < ?');
+function pruneSegments(): void { cleanupSegments.run(Math.floor(Date.now() / DAY_MS) - SEGMENT_RETENTION_DAYS); }
+pruneSegments();
+setInterval(pruneSegments, 24 * 60 * 60_000).unref();
 
 const ingest = db.transaction((userId: string, days: number[], segments: Segment[], receivedAt: number) => {
   for (const day of days) {addToDay.run(day, userId, 0);}
+  const oldestSegmentDay = Math.floor(receivedAt / DAY_MS) - SEGMENT_RETENTION_DAYS;
   for (const segment of segments) {
+    if (segment.day < oldestSegmentDay) {continue;}
     const previous = getSegment.get(segment.day, userId, segment.sessionId)?.listening_ms ?? 0;
     if (segment.listeningMs <= previous) {continue;}
+    if (previous === 0 && countDaySegments.get(segment.day, userId)!.count >= MAX_SESSIONS_PER_DAY) {continue;}
     const late = Number(receivedAt - segment.endedAt >= LATE_UPLOAD_MS);
     upsertSegment.run(segment.day, userId, segment.sessionId, segment.startedAt, segment.endedAt, segment.listeningMs, late);
     addToDay.run(segment.day, userId, segment.listeningMs - previous);
@@ -224,7 +241,7 @@ function readAdminCookie(req: Request): string | undefined {
 
 export function createAnalyticsRouter(liveMetrics: () => SocketMetrics): Router {
   const router = Router();
-  const loginLimiter = createRateLimiter(LOGIN_WINDOW_MS, 10);
+  let cachedSnapshot: ReturnType<typeof snapshot> | undefined;
 
   router.use(analyticsTransport);
 
@@ -232,6 +249,7 @@ export function createAnalyticsRouter(liveMetrics: () => SocketMetrics): Router 
     const userId = (req as Request & { userId?: string }).userId;
     const user = userId ? getUserById(userId) : undefined;
     if (user?.verified !== 1) {res.sendStatus(403); return;}
+    if (!enforceLimit(res, INGEST_LIMIT.check(user.id))) {return;}
     const now = Date.now();
     const batch = parseActivity(req.body, Math.floor(user.created_at / DAY_MS), now);
     if (!batch) {res.status(400).json({ error: 'Invalid activity batch.' }); return;}
@@ -240,24 +258,18 @@ export function createAnalyticsRouter(liveMetrics: () => SocketMetrics): Router 
   });
 
   router.post('/login', async (req, res) => {
-    const { email, password } = req.body ?? {};
+    const { email, password, code } = req.body ?? {};
     if (typeof email !== 'string' || email.length > 254 || typeof password !== 'string' || password.length > 1_024) {
       res.status(400).json({ error: 'Enter your email address and password.' });
       return;
     }
-    const key = req.ip ?? req.socket.remoteAddress ?? 'unknown';
-    const limit = loginLimiter.check(key);
-    if (!limit.allowed) {
-      res.set('Retry-After', String(limit.retryAfterSeconds));
-      res.status(429).json({ error: 'Too many sign-in attempts. Try again in a few minutes.' });
-      return;
-    }
+    if (!checkLoginLimit(req, res, email)) {return;}
     const user = await authenticateUser(email.trim(), password);
-    if (!user || !isAdminUser(user)) {
-      res.status(401).json({ error: 'Sign in with an approved admin account.' });
+    if (!user || !isAdminUser(user) || !verifyAdminMfa(user, code)) {
+      res.status(401).json({ error: 'Check your admin credentials and authenticator code.' });
       return;
     }
-    loginLimiter.reset(key);
+    resetLoginLimit(email);
     res.cookie(ADMIN_COOKIE, issueAdminToken(user), {
       httpOnly: true,
       sameSite: 'strict',
@@ -269,6 +281,8 @@ export function createAnalyticsRouter(liveMetrics: () => SocketMetrics): Router 
   });
 
   router.post('/logout', (req, res) => {
+    const token = readAdminCookie(req);
+    if (token) {revokeAdminToken(token);}
     res.clearCookie(ADMIN_COOKIE, { path: COOKIE_PATH, httpOnly: true, sameSite: 'strict', secure: req.secure });
     res.sendStatus(204);
   });
@@ -281,7 +295,8 @@ export function createAnalyticsRouter(liveMetrics: () => SocketMetrics): Router 
       res.status(401).json({ error: 'Sign in with an approved admin account.' });
       return;
     }
-    res.json(snapshot(liveMetrics()));
+    if (!cachedSnapshot || Date.now() - cachedSnapshot.generatedAt > 5000) {cachedSnapshot = snapshot(liveMetrics());}
+    res.json({ ...cachedSnapshot, live: { ...liveMetrics(), uptimeSeconds: Math.floor(process.uptime()) } });
   });
 
   return router;

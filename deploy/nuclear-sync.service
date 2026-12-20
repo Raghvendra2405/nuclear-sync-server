@@ -1,0 +1,32 @@
+[Unit]
+Description=Nuclear Sync Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nuclear-sync
+Group=nuclear-sync
+WorkingDirectory=/opt/nuclear-sync-server
+EnvironmentFile=/etc/nuclear-sync.env
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=DB_PATH=/var/lib/nuclear-sync/users.db
+ExecStart=/usr/bin/node dist/server.js
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+StateDirectory=nuclear-sync
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

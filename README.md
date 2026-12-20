@@ -94,6 +94,16 @@ Set `ADMIN_EMAILS` to a comma-separated list of existing verified Nuclear
 accounts, then restart the server. Sign in with one of those accounts.
 An empty allowlist grants access to zero accounts.
 
+Production admin sign-in requires an authenticator code. Configure a separate
+Base32 TOTP secret for each administrator using `ADMIN_TOTP_SECRETS`, a JSON
+object keyed by their normalized email address. For example, the value has the
+shape `{"admin@example.com":"<base32 secret>"}`. Generate each secret using
+20 cryptographically random bytes encoded as Base32 and enroll it in the
+administrator's authenticator app with six digits, SHA-1 and a 30-second period.
+Keep the actual secrets in the server environment file. `ADMIN_REQUIRE_MFA=true`
+also enforces MFA outside production. The dashboard accepts each valid code
+only once and revokes the admin session at logout.
+
 For a local test, open `http://localhost:8787/admin/`. In production, set
 `NODE_ENV=production` and `HOST=127.0.0.1` behind a TLS reverse proxy on the
 same machine. The proxy must set `X-Forwarded-Proto: https` and the mobile app
@@ -142,9 +152,9 @@ no cookies/PO-token setup.
    issues crosses the network as plaintext `ws://`/`http://` — fine for
    `localhost`, not acceptable the moment a security group lets the public
    internet reach it. Set `HOST=127.0.0.1` in `.env` so the app only
-   listens on loopback (never directly reachable), then put a domain +
-   Let's Encrypt cert behind a reverse proxy (Caddy, same pattern as the
-   old backend's deploy) on port 443, forwarding to `127.0.0.1:8787` and
+   listens on loopback (never directly reachable), then use a free certificate
+   for the public IP (see below) and an Nginx reverse proxy on port 443,
+   forwarding to `127.0.0.1:8787` and
    setting `X-Forwarded-Proto: https`. Do this before step 7, not after.
 6. **Keep it running** across reboots/crashes — a minimal systemd unit:
    ```ini
@@ -173,10 +183,80 @@ no cookies/PO-token setup.
    thing YouTube could rate-limit, so a single stable IP is fine
    indefinitely.
 8. **Point the mobile app at it:** set `EXPO_PUBLIC_SYNC_SERVER_URL` to
-   `wss://your-domain` (never the bare instance IP/port — that path is
-   plaintext and, per step 7, shouldn't even be reachable). Also remove the
+   `wss://your-domain` or the certified IP address described below. Also remove the
    mobile app's `network_security_config.xml` cleartext allowance for
    `localhost`/`10.0.2.2` once pointed at this real `wss://` server — it
    exists only to unblock local dev testing against plain `ws://localhost`,
    and should shrink back to nothing (HTTPS-only) now that there's a real
    TLS endpoint to point at instead.
+
+### TLS with a public IP (no purchased domain)
+
+Let's Encrypt issues [free short-lived IP certificates](https://letsencrypt.org/2026/03/11/shorter-certs-certbot).
+Use Certbot 5.4+ with the existing stable public IP. Create `/var/www/acme`
+and initially enable only the port 80 block from `nginx-ip.conf.example`.
+Replace `YOUR_PUBLIC_IP` with the stable IP, reload Nginx, and request a certificate:
+
+```sh
+sudo certbot certonly --preferred-profile shortlived --webroot \
+    --webroot-path /var/www/acme --ip-address YOUR_PUBLIC_IP \
+    --deploy-hook 'systemctl reload nginx'
+```
+
+Use `--dry-run` for the first issuance test, then request a trusted certificate.
+Enable the port 443 server block after the trusted certificate exists.
+Configure the reverse proxy to serve the certificate on 443, forward HTTP and
+WebSocket requests to 127.0.0.1:8787, and replace X-Forwarded-Proto and
+X-Forwarded-For with the trusted proxy's values. Redact request query strings
+from access logs. See `nginx-ip.conf.example` for a configuration template.
+Keep automatic renewal active; these certificates expire after about six days.
+Verify `https://YOUR_PUBLIC_IP/health` with ordinary certificate validation.
+
+After the secure endpoint is working, use `HOST=127.0.0.1` and
+`REQUIRE_TLS=true` on the server and `wss://YOUR_PUBLIC_IP` in the mobile app.
+Set `ALLOW_LEGACY_WS_TOKEN=false` after older apps have migrated to the
+Authorization header or a single-use ticket. Direct access to port 8787 can
+then be closed. `/ready` checks database availability.
+
+For the mobile app, export `EXPO_PUBLIC_REQUIRE_TLS=true` in the build shell
+together with `EXPO_PUBLIC_SYNC_SERVER_URL=wss://YOUR_PUBLIC_IP`. The new build
+selects an HTTPS/WSS-only Android network configuration and removes iOS App
+Transport Security exceptions. The existing IP-and-port build uses the legacy
+configuration during the rollout.
+
+### Session and protocol migration
+
+The updated app requests session version 2 when logging in or completing an OTP
+flow. These sessions use a 15-minute access token and a rotating refresh token
+with a 30-day absolute lifetime. The server stores only hashes of refresh tokens.
+Logout revokes the device session and closes its listening-party sockets.
+Existing accounts' bcrypt hashes migrate to Node's native asynchronous scrypt
+on successful password authentication. The old application can continue using
+its existing session format during the upgrade. Set `REQUIRE_SESSION_V2=true`
+once the updated app is deployed to reject legacy access tokens.
+
+The new WebSocket protocol sends revisioned queue and playback updates. A
+full snapshot remains available for reconnection and older clients. Recent
+active rooms can be restored after a restart for up to two minutes. Limits on
+connection, room, queue and message counts protect server resources.
+
+### Backups
+
+After building, run `npm run backup -- /secure/path/new-backup.db` to create
+a consistent backup of the SQLite database. `DB_PATH` can override
+the default `users.db`. Restrict access, encrypt backups before storing them
+off-host, and periodically test a restore using a separate database location.
+The backup command checks SQLite integrity before reporting success.
+
+The `deploy/` directory contains systemd units for a dedicated service account
+and a daily backup timer. Adapt the installation paths and environment file for
+your instance. Move the existing database and its WAL safely before switching
+`DB_PATH`; take an online backup first. The template keeps 14 days of local
+backups. Store a separate encrypted copy off-host.
+
+### Verification
+
+`npm run test:security` builds the server and exercises session rotation,
+revocation, WebSocket tickets, rate and payload limits, protocol compatibility
+and listening-party restart recovery using a temporary database and loopback
+server. The test never reads or modifies the existing `users.db`.

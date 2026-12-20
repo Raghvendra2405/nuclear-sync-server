@@ -1,0 +1,20 @@
+[Unit]
+Description=Verified Nuclear SQLite backup
+
+[Service]
+Type=oneshot
+User=nuclear-sync
+Group=nuclear-sync
+WorkingDirectory=/opt/nuclear-sync-server
+EnvironmentFile=/etc/nuclear-sync.env
+Environment=DB_PATH=/var/lib/nuclear-sync/users.db
+StateDirectory=nuclear-sync
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/bin/mkdir -p /var/lib/nuclear-sync/backups
+ExecStart=/bin/sh -c 'exec /usr/bin/node dist/backup.js /var/lib/nuclear-sync/backups/nuclear-sync-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).db'
+ExecStartPost=/usr/bin/find /var/lib/nuclear-sync/backups -maxdepth 1 -type f -name nuclear-sync-*.db -mtime +14 -delete
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

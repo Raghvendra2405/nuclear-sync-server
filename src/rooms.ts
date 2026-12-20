@@ -2,6 +2,7 @@ import { customAlphabet } from 'nanoid';
 import type { WebSocket } from 'ws';
 
 import type { Member, QueueItem, RoomMode, RoomState, TrackMeta } from './protocol.js';
+import { db } from './db.js';
 
 // Unambiguous charset (no 0/O/1/I) — these codes get read aloud/typed by hand.
 const roomCode = customAlphabet('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 5);
@@ -11,11 +12,18 @@ const memberId = customAlphabet('abcdefghijklmnopqrstuvwxyz0123456789', 12);
 // phone briefly dropped connection (screen lock, tunnel blip) and is about to
 // reconnect — not worth losing the whole session's queue over that.
 const EMPTY_ROOM_GRACE_MS = 30_000;
+const RECOVERY_GRACE_MS = 120_000;
+export const MAX_ROOMS = 2000;
+export const MAX_ROOM_MEMBERS = 40;
+export const MAX_QUEUE_ITEMS = 200;
+const MAX_TOTAL_QUEUE_ITEMS = 15_000;
+let queuedTracks = 0;
 
 type Connection = { ws: WebSocket; memberId: string };
 
 class Room {
   code: string;
+  revision = 0;
   queue: QueueItem[] = [];
   currentIndex = 0;
   isPlaying = false;
@@ -38,6 +46,7 @@ class Room {
   state(): RoomState {
     return {
       code: this.code,
+      revision: this.revision,
       members: [...this.members.values()],
       queue: this.queue,
       currentIndex: this.currentIndex,
@@ -59,6 +68,7 @@ class Room {
   private settlePosition(): void {
     if (this.isPlaying) {
       this.positionMs += Date.now() - this.positionAtMs;
+      this.positionMs = Math.max(0, Math.min(this.positionMs, this.queue[this.currentIndex]?.track.durationMs ?? 86_400_000));
     }
     this.positionAtMs = Date.now();
   }
@@ -85,7 +95,8 @@ class Room {
     // was never actually playing.
     if (this.queue.length === 0) {return;}
     this.settlePosition();
-    this.positionMs = Math.max(0, positionMs);
+    const duration = this.queue[this.currentIndex]?.track.durationMs;
+    this.positionMs = Math.min(Math.max(0, positionMs), duration ?? 24 * 60 * 60_000);
   }
 
   skipTo(index: number): void {
@@ -95,7 +106,8 @@ class Room {
     this.positionMs = 0;
   }
 
-  addToQueue(track: TrackMeta, addedBy: string): void {
+  addToQueue(track: TrackMeta, addedBy: string): boolean {
+    if (this.queue.length >= MAX_QUEUE_ITEMS || queuedTracks >= MAX_TOTAL_QUEUE_ITEMS) {return false;}
     // Belt-and-suspenders alongside the seek() guard above: adding the
     // first track to an empty queue should always start it fresh at 0,
     // regardless of what stale positionMs might otherwise be sitting
@@ -105,11 +117,14 @@ class Room {
       this.positionAtMs = Date.now();
     }
     this.queue.push({ track, addedBy });
+    queuedTracks++;
+    return true;
   }
 
   removeFromQueue(index: number): void {
     if (index < 0 || index >= this.queue.length) {return;}
     this.queue.splice(index, 1);
+    queuedTracks--;
     if (index < this.currentIndex) {
       this.currentIndex--;
     } else if (index === this.currentIndex) {
@@ -142,8 +157,62 @@ class Room {
 
 const rooms = new Map<string, Room>();
 const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const dirtyRooms = new Set<Room>();
 
-function scheduleCleanupIfEmpty(room: Room): void {
+db.exec(`CREATE TABLE IF NOT EXISTS sync_rooms (
+  code TEXT PRIMARY KEY,
+  host_user_id TEXT,
+  state_json TEXT NOT NULL,
+  refreshed_at INTEGER NOT NULL
+)`);
+const saveRoom = db.prepare(`INSERT INTO sync_rooms(code, host_user_id, state_json, refreshed_at) VALUES (?, ?, ?, ?)
+  ON CONFLICT(code) DO UPDATE SET host_user_id = excluded.host_user_id, state_json = excluded.state_json,
+    refreshed_at = excluded.refreshed_at`);
+const removeRoom = db.prepare('DELETE FROM sync_rooms WHERE code = ?');
+const deleteExpiredRooms = db.prepare('DELETE FROM sync_rooms WHERE refreshed_at < ?');
+const readPersistedRooms = db.prepare<[], { code: string; host_user_id: string | null; state_json: string }>('SELECT code, host_user_id, state_json FROM sync_rooms');
+
+export function markRoomDirty(room: Room): void { dirtyRooms.add(room); }
+const flushRoomRows = db.transaction((now: number, pending: Room[]) => {
+  for (const room of pending) {
+    const { members: _members, ...state } = room.state();
+    saveRoom.run(room.code, room.hostUserId, JSON.stringify(state), now);
+  }
+  deleteExpiredRooms.run(now - RECOVERY_GRACE_MS);
+});
+
+export function flushRooms(): void {
+  if (!dirtyRooms.size) {return;}
+  const pending = [...dirtyRooms];
+  try { flushRoomRows(Date.now(), pending); dirtyRooms.clear(); }
+  catch { console.error('Could not persist listening party state'); }
+}
+
+deleteExpiredRooms.run(Date.now() - RECOVERY_GRACE_MS);
+for (const stored of readPersistedRooms.all()) {
+  try {
+    const state = JSON.parse(stored.state_json) as RoomState;
+    if (!Array.isArray(state.queue) || state.queue.length > MAX_QUEUE_ITEMS || queuedTracks + state.queue.length > MAX_TOTAL_QUEUE_ITEMS) {removeRoom.run(stored.code); continue;}
+    const room = new Room(stored.code);
+    room.hostUserId = stored.host_user_id;
+    room.queue = state.queue;
+    room.currentIndex = state.currentIndex;
+    room.isPlaying = state.isPlaying;
+    room.positionMs = state.positionMs;
+    room.positionAtMs = state.positionAtMs;
+    room.mode = state.mode;
+    room.revision = state.revision ?? 0;
+    rooms.set(room.code, room);
+    queuedTracks += room.queue.length;
+    scheduleCleanupIfEmpty(room, RECOVERY_GRACE_MS);
+  } catch {removeRoom.run(stored.code);}
+}
+setInterval(flushRooms, 1000).unref();
+setInterval(() => {
+  for (const room of rooms.values()) {if (room.connections.size > 0) {markRoomDirty(room);}}
+}, 30_000).unref();
+
+function scheduleCleanupIfEmpty(room: Room, graceMs = EMPTY_ROOM_GRACE_MS): void {
   if (room.connections.size > 0) {return;}
   const existing = cleanupTimers.get(room.code);
   if (existing) {clearTimeout(existing);}
@@ -152,13 +221,17 @@ function scheduleCleanupIfEmpty(room: Room): void {
     setTimeout(() => {
       if (room.connections.size === 0) {
         rooms.delete(room.code);
+        queuedTracks -= room.queue.length;
+        dirtyRooms.delete(room);
+        removeRoom.run(room.code);
         cleanupTimers.delete(room.code);
       }
-    }, EMPTY_ROOM_GRACE_MS),
+    }, graceMs).unref(),
   );
 }
 
-export function createRoom(): Room {
+export function createRoom(): Room | null {
+  if (rooms.size >= MAX_ROOMS) {return null;}
   let code = roomCode();
   while (rooms.has(code)) {code = roomCode();}
   const room = new Room(code);
