@@ -3,6 +3,7 @@ import type { WebSocket } from 'ws';
 
 import type { Member, QueueItem, RoomMode, RoomState, TrackMeta } from './protocol.js';
 import { db } from './db.js';
+import { trustedArtworkUrl } from './artwork.js';
 
 // Unambiguous charset (no 0/O/1/I) — these codes get read aloud/typed by hand.
 const roomCode = customAlphabet('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', 5);
@@ -195,7 +196,9 @@ for (const stored of readPersistedRooms.all()) {
     if (!Array.isArray(state.queue) || state.queue.length > MAX_QUEUE_ITEMS || queuedTracks + state.queue.length > MAX_TOTAL_QUEUE_ITEMS) {removeRoom.run(stored.code); continue;}
     const room = new Room(stored.code);
     room.hostUserId = stored.host_user_id;
-    room.queue = state.queue;
+    room.queue = state.queue.map(item => ({
+      ...item, track: { ...item.track, artwork: trustedArtworkUrl(item.track.artwork) },
+    }));
     room.currentIndex = state.currentIndex;
     room.isPlaying = state.isPlaying;
     room.positionMs = state.positionMs;

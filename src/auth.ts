@@ -46,6 +46,7 @@ const AUTH_LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const authLoginLimiter = createRateLimiter(AUTH_LOGIN_WINDOW_MS, 40);
 const accountLoginLimiter = createRateLimiter(AUTH_LOGIN_WINDOW_MS, 12, 10_000);
 const publicAuthLimiter = createRateLimiter(60_000, 35, 10_000);
+const socketTicketLimiter = createRateLimiter(60_000, 30, 10_000);
 
 // Caps how often a code can be (re)requested for a given email. Without
 // this, the per-code attempt limit above is trivially bypassed: request a
@@ -76,7 +77,9 @@ const OTP_TTL_MS = 10 * 60 * 1000;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
 const ACCESS_TOKEN_SECONDS = 15 * 60;
 const REFRESH_RETRY_GRACE_MS = 30_000;
-const REQUIRE_SESSION_V2 = process.env.REQUIRE_SESSION_V2 === 'true';
+const REQUIRE_SESSION_V2 = process.env.NODE_ENV === 'production'
+  ? process.env.REQUIRE_SESSION_V2 !== 'false'
+  : process.env.REQUIRE_SESSION_V2 === 'true';
 const SOCKET_TICKET_TTL = 30_000;
 const socketTickets = new Map<string, { token: string; expiresAt: number }>();
 const adminEmails = new Set(
@@ -620,6 +623,8 @@ export function consumeSocketTicket(ticket: string): VerifiedSession | null {
 }
 
 authRouter.post('/socket-ticket', requireAuth, (req, res) => {
+  const { userId } = (req as Request & { authSession: VerifiedSession }).authSession;
+  if (!enforceLimit(res, socketTicketLimiter.check(userId))) return;
   pruneTickets();
   if (socketTickets.size >= 3000) {res.status(503).json({ error: 'Connection capacity reached.' }); return;}
   const ticket = randomBytes(32).toString('base64url');

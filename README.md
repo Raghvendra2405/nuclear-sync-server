@@ -87,6 +87,17 @@ tolerance) before being discarded. Users, by contrast, persist in
 `users.db` (SQLite, gitignored, created on first run) — back this up if you
 care about not losing accounts on a redeploy.
 
+## Optional music recommendations
+
+Set `LASTFM_API_KEY` in the server-only environment file to enable similar-track
+recommendations for updated mobile clients over HTTPS. The authenticated
+`POST /recommendations` route sends only the requested artist, track and limit
+to the provider, applies request and response bounds, and returns normalized
+track metadata. The API key stays on the backend. An unset key yields an empty
+recommendation list; catalog browsing and playback operate independently.
+Use the provider's API under its applicable terms and retain attribution in
+the recommendation view.
+
 ## Admin dashboard
 
 The browser dashboard is served at `/admin/` on the same host as this server.
@@ -112,11 +123,12 @@ Deploy the updated mobile build to start collecting activity. Use `npm ci`
 and `npm run build` for the server and include the `admin/` directory when
 deploying the compiled server.
 
-- Signups use existing account records and UTC calendar periods. The week starts Monday.
-- Active users are unique verified accounts that opened the app or played audio in the period. Listening totals and averages use the last 30 UTC calendar days, including today. Average listening per listener divides total playback time by unique listeners in this period.
-- A listening session continues across track changes and starts again after five minutes without playback. The app stores durations and timestamps in a local SQLite queue and retries uploads while the app is open or playing. Uploads sent five minutes or more after playback ended are labeled delayed.
-- A delayed upload uses the original playback date. Retried and out-of-order uploads of the same session segment only update a previously recorded duration when the new cumulative duration is higher. A session that crosses UTC midnight is allocated to both days and counted as one session in the 30-day period.
-- Playback and app activity are available from the first upload by an updated app. The dashboard uses aggregate account counts and anonymous recent session timing. Reports contain no played track metadata or account contact information.
+- Select up to 366 inclusive UTC dates. Current calendar signup counts and rolling DAU/WAU/MAU use the current UTC date. Registration counts reflect existing accounts, and verified signup counts reflect their current verification status.
+- Active accounts are distinct signed-in accounts reporting an app foreground visit or listening. Listening time is measured from playback progress, split at UTC midnight and summed across devices. A session continues across tracks and starts again after five minutes without measured playback or an app reporter restart.
+- Updated mobile builds collect locally in SQLite even when the configured transport is unavailable. Uploads require HTTPS (the mobile sync URL must use `wss://`), the original account, and connectivity. The v2 protocol acknowledges individual cumulative rows; duplicates and out-of-order retries do not increase totals. Permanently rejected rows stay in the local outbox, while future-dated rows can retry later. Upgrade the server before installing the updated mobile build.
+- Local-file playback is recorded as downloaded-file listening; HTTP(S) playback is recorded as streaming. Older or unclassified reports are shown as unknown source. A delayed session has at least one update received five minutes or more after its reported end. Delay alone cannot establish whether playback happened offline.
+- Daily history and cumulative session-day summaries are retained while the account exists. Previously pruned session detail and activity never collected by older app versions cannot be reconstructed. Dashboard coverage flags identify incomplete historical detail; today's results and previous dates can change as reports arrive.
+- Registration-cohort retention reports exact-day returns on D1, D7 and D30 for currently verified accounts with mature return days in the observed activity history. Daily CSV contains exact integer milliseconds and coverage flags; session CSV contains range-limited timestamps and durations, with up to 50,000 rows per export. Reports include no played-track metadata, account identifiers or contact information.
 
 ## Deploying to EC2
 
@@ -214,8 +226,10 @@ Verify `https://YOUR_PUBLIC_IP/health` with ordinary certificate validation.
 
 After the secure endpoint is working, use `HOST=127.0.0.1` and
 `REQUIRE_TLS=true` on the server and `wss://YOUR_PUBLIC_IP` in the mobile app.
-Set `ALLOW_LEGACY_WS_TOKEN=false` after older apps have migrated to the
-Authorization header or a single-use ticket. Direct access to port 8787 can
+Production disables legacy query-string WebSocket access tokens by default.
+During a legacy-client migration, `ALLOW_LEGACY_WS_TOKEN=true` explicitly
+enables them. The current mobile app uses single-use connection tickets.
+Direct access to port 8787 can
 then be closed. `/ready` checks database availability.
 
 For the mobile app, export `EXPO_PUBLIC_REQUIRE_TLS=true` in the build shell
@@ -235,8 +249,9 @@ revoke other devices. Only sessions belonging to the authenticated account are
 visible or revocable. Device labels contain the platform and sign-in time.
 Existing accounts' bcrypt hashes migrate to Node's native asynchronous scrypt
 on successful password authentication. The old application can continue using
-its existing session format during the upgrade. Set `REQUIRE_SESSION_V2=true`
-once the updated app is deployed to reject legacy access tokens.
+its existing session format during the upgrade when `REQUIRE_SESSION_V2=false`
+is explicitly configured. Production requires the modern session format by
+default.
 
 The new WebSocket protocol sends revisioned queue and playback updates. A
 full snapshot remains available for reconnection and older clients. Recent

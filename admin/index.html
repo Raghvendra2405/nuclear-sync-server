@@ -58,87 +58,142 @@
 
     <div id="dashboard" hidden>
       <div class="page-heading">
-        <div>
-          <h1>Growth overview</h1>
-          <p class="secondary">Account growth, active users and listening activity.</p>
-        </div>
+        <div><h1>Analytics overview</h1><p class="secondary">Account growth, engagement and listening</p></div>
         <p class="updated" id="updated" aria-live="polite"></p>
       </div>
       <p class="notice error" id="dashboard-error" role="alert" hidden></p>
-
+      <form class="panel range-toolbar" id="range-form">
+        <div><label for="preset">Reporting period</label><select id="preset">
+          <option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option>
+          <option value="90">Last 90 days</option><option value="365">Last 365 days</option><option value="custom">Custom dates</option>
+        </select></div>
+        <div><label for="from">From (UTC)</label><input type="date" id="from" required></div>
+        <div><label for="to">Through (UTC)</label><input type="date" id="to" required></div>
+        <button class="button button-primary" type="submit">Apply dates</button>
+        <button class="button export-button" id="export-daily" type="button">Export daily CSV</button>
+        <button class="button" id="export-sessions" type="button">Export sessions CSV</button>
+      </form>
+      <p class="range-summary" id="range-summary"></p>
       <dl class="headline">
-        <div class="panel stat"><dt>Registered users</dt><dd id="total"></dd><p id="verified"></p></div>
-        <div class="panel stat"><dt>Active users</dt><dd id="active-today"></dd><p>Today</p></div>
-        <div class="panel stat"><dt>Avg. listening per listener</dt><dd id="listening-average"></dd><p>Last 30 days</p></div>
-        <div class="panel stat"><dt>Listening parties</dt><dd id="active-rooms"></dd><p>Active now</p></div>
+        <div class="panel stat"><dt>Registered accounts</dt><dd id="total"></dd><p id="verified"></p></div>
+        <div class="panel stat"><dt>New accounts in period</dt><dd id="range-signups"></dd><p id="range-verified"></p></div>
+        <div class="panel stat"><dt>Reporting active accounts</dt><dd id="range-active"></dd><p id="range-listeners"></p></div>
+        <div class="panel stat accent"><dt>Reported listening time</dt><dd id="listening-total"></dd><p id="listening-average-note"></p></div>
       </dl>
-
-      <div class="two-columns">
-        <section class="panel block" aria-labelledby="signup-title">
-          <div class="section-heading"><h2 id="signup-title">New users</h2><span>Calendar periods · UTC</span></div>
-          <dl class="periods">
-            <div><dt>Today</dt><dd id="new-today"></dd></div>
-            <div><dt>This week</dt><dd id="new-week"></dd></div>
-            <div><dt>This month</dt><dd id="new-month"></dd></div>
-            <div><dt>This year</dt><dd id="new-year"></dd></div>
-          </dl>
-        </section>
-        <section class="panel block" aria-labelledby="engagement-title">
-          <div class="section-heading"><h2 id="engagement-title">Active audience</h2><span>Unique accounts</span></div>
-          <dl class="periods">
-            <div><dt>Today</dt><dd id="engaged-today"></dd></div>
-            <div><dt>Last 7 days</dt><dd id="engaged-week"></dd></div>
-            <div><dt>Last 30 days</dt><dd id="engaged-month"></dd></div>
-            <div><dt>Daily / monthly</dt><dd id="stickiness"></dd></div>
-          </dl>
-        </section>
-      </div>
 
       <section class="panel block chart-panel" aria-labelledby="trend-title">
         <div class="section-heading chart-heading">
-          <div><h2 id="trend-title">Daily trends</h2><p class="secondary">Last 30 days · UTC</p></div>
-          <div class="segments" role="group" aria-label="Trend metric">
-            <button class="segment" id="show-signups" type="button" aria-pressed="true">Signups</button>
-            <button class="segment" id="show-active" type="button" aria-pressed="false">Active users</button>
-          </div>
+          <div><h2 id="trend-title">Daily trends</h2><p class="secondary">By original activity date, UTC</p></div>
+          <div><label class="sr-only" for="metric">Trend metric</label><select id="metric">
+            <option value="signups">New accounts</option><option value="active">Active accounts</option>
+            <option value="listeners">Listeners</option><option value="listeningMs">Listening hours</option>
+            <option value="downloadedMs">Downloaded-file hours</option><option value="streamedMs">Streaming hours</option>
+            <option value="sessionDays">Session-days</option>
+          </select></div>
         </div>
         <p class="chart-detail" id="chart-detail" aria-live="polite"></p>
-        <div class="chart" id="chart" aria-label="Daily counts"></div>
-        <div class="chart-dates"><span id="first-date"></span><span id="last-date"></span></div>
+        <div class="chart-layout"><div class="chart-axis" id="chart-axis"></div><div><div class="chart" id="chart" aria-label="Daily counts"></div>
+        <div class="chart-dates"><span id="first-date"></span><span id="last-date"></span></div></div></div>
         <p class="secondary chart-note" id="activity-note"></p>
       </section>
 
       <div class="two-columns">
+        <section class="panel block" aria-labelledby="signup-title">
+          <div class="section-heading"><h2 id="signup-title">Account growth</h2><span>Current calendar periods &middot; UTC</span></div>
+          <dl class="periods">
+            <div><dt>Today</dt><dd id="new-today"></dd></div>
+            <div><dt>This week (Mon&ndash;Sun)</dt><dd id="new-week"></dd></div>
+            <div><dt>This month</dt><dd id="new-month"></dd></div>
+            <div><dt>This year</dt><dd id="new-year"></dd></div>
+          </dl>
+          <p class="secondary footnote">All existing accounts, including those awaiting verification.</p>
+        </section>
+        <section class="panel block" aria-labelledby="engagement-title">
+          <div class="section-heading"><h2 id="engagement-title">Active audience</h2><span>Current rolling periods &middot; UTC</span></div>
+          <dl class="periods">
+            <div><dt>Day (DAU)</dt><dd id="engaged-today"></dd></div>
+            <div><dt>7 days (WAU)</dt><dd id="engaged-week"></dd></div>
+            <div><dt>30 days (MAU)</dt><dd id="engaged-month"></dd></div>
+            <div><dt>DAU / MAU</dt><dd id="stickiness"></dd></div>
+          </dl>
+          <p class="secondary footnote">Distinct accounts reporting a foreground visit or listening. Today is partial.</p>
+          <p class="secondary footnote" id="rolling-coverage"></p>
+        </section>
+      </div>
+
+      <div class="two-columns">
         <section class="panel block" aria-labelledby="listening-title">
-          <div class="section-heading"><h2 id="listening-title">Listening</h2><span>Last 30 days</span></div>
+          <div class="section-heading"><h2 id="listening-title">Listening behavior</h2><span>Selected period</span></div>
           <dl class="details">
-            <div><dt>Total listening time</dt><dd id="listening-total"></dd></div>
             <div><dt>Unique listeners</dt><dd id="listeners"></dd></div>
             <div><dt>Listening sessions</dt><dd id="sessions"></dd></div>
-            <div><dt>Average session</dt><dd id="session-average"></dd></div>
-            <div><dt>Sessions with delayed uploads</dt><dd id="delayed-sessions"></dd></div>
+            <div><dt>Mean listening per listener</dt><dd id="listening-average"></dd></div>
+            <div><dt>Mean listening per session</dt><dd id="session-average"></dd></div>
+            <div><dt>Sessions with delayed updates</dt><dd id="delayed-sessions"></dd></div>
+            <div><dt>Reporting account-days</dt><dd id="user-days"></dd></div>
           </dl>
+          <p class="secondary footnote">Sessions group listening on one app instance with gaps of up to 5 minutes. Only listening inside the selected dates is counted.</p>
+        </section>
+        <section class="panel block" aria-labelledby="source-title">
+          <div class="section-heading"><h2 id="source-title">Playback source</h2><span>Selected period</span></div>
+          <div class="source-bar" aria-label="Listening time distribution"><span id="downloaded-bar"></span><span id="streamed-bar"></span><span id="unknown-bar"></span></div>
+          <dl class="details source-details">
+            <div><dt><span class="dot downloaded"></span>Downloaded files</dt><dd id="downloaded"></dd></div>
+            <div><dt><span class="dot streamed"></span>Network streams</dt><dd id="streamed"></dd></div>
+            <div><dt><span class="dot unknown"></span>Unknown source</dt><dd id="unknown"></dd></div>
+          </dl>
+          <p class="secondary footnote">Downloaded files can play with or without internet. Unknown source includes older app reports. A delayed update means receipt at least 5 minutes after its reported end.</p>
+        </section>
+      </div>
+
+      <div class="two-columns">
+        <section class="panel block" aria-labelledby="retention-title">
+          <div class="section-heading"><h2 id="retention-title">Registration cohort retention</h2><span>Selected signup dates</span></div>
+          <div class="table-scroll"><table>
+            <thead><tr><th>Return day</th><th>Eligible</th><th>Returned</th><th>Rate</th></tr></thead><tbody id="retention"></tbody>
+          </table></div>
+          <p class="secondary footnote">Currently verified accounts created during eligible dates. Return means reported activity on the exact day after registration. Cohorts need a complete return day within the observed activity history.</p>
         </section>
         <section class="panel block" aria-labelledby="live-title">
           <div class="section-heading"><h2 id="live-title">Sync server</h2><span class="live"><span aria-hidden="true"></span>Live snapshot</span></div>
           <dl class="details">
-            <div><dt>Open sockets</dt><dd id="connections"></dd></div>
-            <div><dt>Connected accounts</dt><dd id="connected"></dd></div>
+            <div><dt>Open listening-party sockets</dt><dd id="connections"></dd></div>
+            <div><dt>Connected party accounts</dt><dd id="connected"></dd></div>
             <div><dt>Active rooms</dt><dd id="rooms"></dd></div>
             <div><dt>Server uptime</dt><dd id="uptime"></dd></div>
           </dl>
-          <p class="secondary footnote">Socket counts cover the listening-party server.</p>
+          <p class="secondary footnote">These connections cover the listening-party service only.</p>
         </section>
       </div>
-
+      <section class="panel block quality-panel" aria-labelledby="quality-title">
+        <div class="section-heading"><h2 id="quality-title">Data coverage &amp; upload quality</h2><span>Receipt dates &middot; UTC</span></div>
+        <dl class="quality-grid">
+          <div><dt>Earliest activity date</dt><dd id="first-activity"></dd></div>
+          <div><dt>Reporting accounts since upgrade</dt><dd id="reporting-accounts"></dd></div>
+          <div><dt>Last recorded receipt (UTC)</dt><dd id="last-receipt"></dd></div>
+          <div><dt>Upload batches in period</dt><dd id="batches"></dd></div>
+          <div><dt>Accepted session updates</dt><dd id="accepted-updates"></dd></div>
+          <div><dt>Duplicate/older updates</dt><dd id="duplicates"></dd></div>
+          <div><dt>Rejected row attempts</dt><dd id="rejected"></dd></div>
+          <div><dt>Deferred row attempts</dt><dd id="retries"></dd></div>
+        </dl>
+        <p class="footnote" id="coverage-note"></p>
+        <p class="secondary footnote" id="receipt-coverage"></p>
+        <p class="secondary footnote">Listening is measured from playback progress on signed-in devices. Offline uploads can revise earlier dates. Unreported activity and non-reporting app versions are unobservable. Concurrent device playback is summed. A dash means unavailable or undefined. Receipt counters begin with the upgraded server.</p>
+      </section>
+      <section class="panel block dataset-panel" aria-labelledby="daily-title">
+        <div class="section-heading"><h2 id="daily-title">Daily dataset</h2><span>UTC &middot; listening in decimal hours</span></div>
+        <div class="table-scroll daily-scroll"><table>
+          <thead><tr><th>Date</th><th>Signups</th><th>Now verified</th><th>Active</th><th>Listeners</th><th>Hours</th><th>Downloaded h</th><th>Streamed h</th><th>Unknown h</th><th>Session-days</th><th>Delayed</th><th>Coverage</th></tr></thead>
+          <tbody id="daily-rows"></tbody>
+        </table></div>
+        <p class="secondary footnote">Session-days count one session per UTC date. A session crossing midnight appears on both dates and once in the period's distinct session total. CSV includes integer milliseconds and coverage flags.</p>
+      </section>
       <section class="panel block" aria-labelledby="recent-title">
-        <div class="section-heading"><h2 id="recent-title">Recent sessions</h2><span>UTC</span></div>
-        <p id="sessions-empty" class="secondary" hidden>Sessions appear here after the app uploads listening activity.</p>
+        <div class="section-heading"><h2 id="recent-title">Recent reported sessions</h2><span>Within selected dates &middot; UTC</span></div>
+        <p id="sessions-empty" class="secondary" hidden>No session details received for these dates.</p>
         <div class="table-scroll" id="session-table">
-          <table>
-            <thead><tr><th scope="col">Started</th><th scope="col">Ended</th><th scope="col">Listening time</th><th scope="col">Upload</th></tr></thead>
-            <tbody id="recent-sessions"></tbody>
-          </table>
+          <table><thead><tr><th>Started</th><th>Ended</th><th>Listening</th><th>Downloaded</th><th>Streamed</th><th>Upload</th></tr></thead><tbody id="recent-sessions"></tbody></table>
         </div>
       </section>
     </div>

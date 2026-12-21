@@ -3,14 +3,39 @@ const numbers = new Intl.NumberFormat();
 const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 });
 const dayFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 const sessionFormat = new Intl.DateTimeFormat(undefined, {
-  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'UTC',
+  year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'UTC',
 });
-const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const timeFormat = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZone: 'UTC' });
 const DAY_MS = 86_400_000;
 
 let snapshot;
 let metric = 'signups';
 let selectedDay;
+let appliedRange;
+let appliedDays = 30;
+const isoDay = (day) => new Date(day * DAY_MS).toISOString().slice(0, 10);
+const today = () => Math.floor(Date.now() / DAY_MS);
+const hours = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const absent = '\u2014';
+const fmt = (value) => value === null || value === undefined ? absent : numbers.format(value);
+const fmtHours = (ms) => ms === null || ms === undefined ? absent : hours.format(ms / 3_600_000);
+function presetDates() {
+  const days = Number(byId('preset').value);
+  byId('to').max = isoDay(today());
+  byId('from').max = isoDay(today());
+  if (days) {
+    byId('from').value = isoDay(today() - days + 1);
+    byId('to').value = isoDay(today());
+  }
+}
+function currentRange() {
+  return appliedDays ? { from: isoDay(today() - appliedDays + 1), to: isoDay(today()) } : appliedRange;
+}
+function rangeQuery(range = currentRange()) {
+  return range ? '?' + new URLSearchParams(range) : '';
+}
+presetDates();
+
 let requestInFlight = false;
 let sessionVersion = 0;
 
@@ -21,7 +46,7 @@ function showMessage(id, message = '') {
 }
 
 function formatDuration(ms) {
-  if (ms === null) return '—';
+  if (ms === null || ms === undefined) return '—';
   const seconds = Math.round(ms / 1_000);
   const days = Math.floor(seconds / 86_400);
   const hours = Math.floor(seconds / 3_600) % 24;
@@ -67,20 +92,33 @@ const request = (path, body) => requestFrom('/analytics/', path, body);
 // admin dashboard has no separate credential store of its own.
 const authRequest = (path, body) => requestFrom('/auth/', path, body);
 
+const chartLabels = {
+  signups: 'new accounts', active: 'active accounts', listeners: 'listeners', listeningMs: 'listening hours',
+  downloadedMs: 'downloaded-file hours', streamedMs: 'streaming hours', sessionDays: 'session-days',
+};
+
 function renderChart() {
   if (!snapshot) return;
-  const { trend, activitySinceDay } = snapshot;
-  const rows = trend.filter((row) => metric === 'signups' || (activitySinceDay !== null && row.day >= activitySinceDay));
-  const max = Math.max(1, ...rows.map((row) => row[metric]));
-  const label = metric === 'signups' ? 'signups' : 'active users';
-  const detail = (row) => dayFormat.format(row.day * DAY_MS) + ' · ' + numbers.format(row[metric]) + ' ' + label;
-  const focusedDay = document.activeElement?.dataset.day;
+  const { trend } = snapshot;
+  const rows = trend.filter(row => row[metric] !== null);
+  const isTime = metric.endsWith('Ms');
+  const value = row => row[metric] / (isTime ? 3_600_000 : 1);
+  const axisMax = Math.max(4, Math.ceil(Math.max(0, ...rows.map(value)) / 4) * 4);
+  const detail = row => row.date + (row.partial ? ' (partial)' : '') + ' - ' +
+    (isTime ? hours.format(value(row)) : numbers.format(value(row))) + ' ' + chartLabels[metric];
   const chart = byId('chart');
+  chart.style.gridTemplateColumns = 'repeat(' + trend.length + ', minmax(0, 1fr))';
+  chart.style.gap = trend.length > 90 ? '0px' : trend.length > 45 ? '1px' : '2px';
+  byId('chart-axis').replaceChildren(...[4, 3, 2, 1, 0].map(step => {
+    const label = document.createElement('span');
+    label.textContent = numbers.format(axisMax * step / 4);
+    return label;
+  }));
+  const focusedDay = document.activeElement?.dataset.day;
   const buttons = [];
-
-  function select(index, focus = false) {
-    selectedDay = trend[index].day;
-    byId('chart-detail').textContent = detail(trend[index]);
+  function select(row, focus = false) {
+    selectedDay = row.day;
+    byId('chart-detail').textContent = detail(row);
     for (const button of buttons) {
       const selected = Number(button.dataset.day) === selectedDay;
       button.setAttribute('aria-pressed', String(selected));
@@ -88,87 +126,117 @@ function renderChart() {
       if (selected && focus) button.focus();
     }
   }
-
-  chart.replaceChildren(...trend.map((row, index) => {
-    if (metric === 'active' && !rows.includes(row)) return document.createElement('span');
+  chart.replaceChildren(...trend.map(row => {
+    if (row[metric] === null) return document.createElement('span');
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'bar';
     button.dataset.day = String(row.day);
+    button.dataset.partial = String(row.partial);
     button.title = detail(row);
     button.setAttribute('aria-label', detail(row));
     const bar = document.createElement('span');
-    bar.style.setProperty('--height', row[metric] / max * 100 + '%');
+    bar.style.setProperty('--height', value(row) / axisMax * 100 + '%');
     button.append(bar);
-    button.addEventListener('click', () => select(index));
-    button.addEventListener('keydown', (event) => {
-      const first = trend.indexOf(rows[0]);
-      if (event.key === 'ArrowLeft') select(Math.max(first, index - 1), true);
-      else if (event.key === 'ArrowRight') select(Math.min(trend.length - 1, index + 1), true);
-      else if (event.key === 'Home') select(first, true);
-      else if (event.key === 'End') select(trend.length - 1, true);
+    button.addEventListener('click', () => select(row));
+    button.addEventListener('keydown', event => {
+      const index = rows.indexOf(row);
+      if (event.key === 'ArrowLeft') select(rows[Math.max(0, index - 1)], true);
+      else if (event.key === 'ArrowRight') select(rows[Math.min(rows.length - 1, index + 1)], true);
+      else if (event.key === 'Home') select(rows[0], true);
+      else if (event.key === 'End') select(rows[rows.length - 1], true);
       else return;
       event.preventDefault();
     });
     buttons.push(button);
     return button;
   }));
-  const last = trend[trend.length - 1];
-  const chosen = rows.find((row) => row.day === selectedDay) ?? rows[rows.length - 1];
-  if (chosen) select(trend.indexOf(chosen), focusedDay === String(chosen.day));
-  else byId('chart-detail').textContent = 'Awaiting activity from updated app installs.';
-  byId('first-date').textContent = dayFormat.format(trend[0].day * DAY_MS);
-  byId('last-date').textContent = dayFormat.format(last.day * DAY_MS);
+  const chosen = rows.find(row => row.day === selectedDay) ?? rows.at(-1);
+  if (chosen) select(chosen, focusedDay === String(chosen.day));
+  else byId('chart-detail').textContent = 'No observed activity in this period.';
+  byId('first-date').textContent = trend[0].date;
+  byId('last-date').textContent = trend.at(-1).date;
+}
+
+function tableRow(cells) {
+  const row = document.createElement('tr');
+  for (const value of cells) row.insertCell().textContent = value;
+  return row;
 }
 
 function renderDashboard(data) {
-  snapshot = data;
-  const { users, active, listening, live, recentSessions } = data;
-  const activityAvailable = data.activitySinceDay !== null;
-  const values = {
-    total: users.total,
-    'active-today': activityAvailable ? active.daily : null,
-    'active-rooms': live.activeRooms,
-    'new-today': users.today,
-    'new-week': users.week,
-    'new-month': users.month,
-    'new-year': users.year,
-    'engaged-today': activityAvailable ? active.daily : null,
-    'engaged-week': activityAvailable ? active.weekly : null,
-    'engaged-month': activityAvailable ? active.monthly : null,
-    listeners: activityAvailable ? listening.listeners : null,
-    sessions: activityAvailable ? listening.sessions : null,
-    'delayed-sessions': activityAvailable ? listening.lateSessions : null,
-    connections: live.connections,
-    connected: live.connectedUsers,
-    rooms: live.activeRooms,
-  };
-  for (const [id, value] of Object.entries(values)) {
-    byId(id).textContent = value === null ? '—' : numbers.format(value);
+  byId('from').max = isoDay(today());
+  byId('to').max = isoDay(today());
+  if (appliedDays && (!snapshot || (byId('from').value === snapshot.range.from && byId('to').value === snapshot.range.to))) {
+    byId('from').value = data.range.from;
+    byId('to').value = data.range.to;
   }
-
-  byId('verified').textContent = numbers.format(users.verified) + ' verified' +
-    (users.total ? ' · ' + percent.format(users.verified / users.total) : '');
+  snapshot = data;
+  const { users, active, listening, live, selected, quality, range } = data;
+  const available = range.activityAvailable;
+  const observed = value => available ? value : null;
+  const currentObserved = data.activitySinceDay !== null && data.activitySinceDay <= today();
+  const receiptsObserved = quality.receiptSinceDay !== null && isoDay(quality.receiptSinceDay) <= range.to;
+  const receipt = value => receiptsObserved ? value : null;
+  const current = value => currentObserved ? value : null;
+  const counts = {
+    total: users.total, 'range-signups': selected.signups, 'range-active': observed(selected.active),
+    'new-today': users.today, 'new-week': users.week, 'new-month': users.month, 'new-year': users.year,
+    'engaged-today': current(active.daily), 'engaged-week': current(active.weekly), 'engaged-month': current(active.monthly),
+    listeners: observed(listening.listeners), sessions: observed(listening.sessions),
+    'delayed-sessions': observed(listening.lateSessions), 'user-days': observed(selected.userDays),
+    connections: live.connections, connected: live.connectedUsers, rooms: live.activeRooms,
+    'reporting-accounts': quality.accounts, batches: receipt(quality.batches), 'accepted-updates': receipt(quality.acceptedSegments),
+    duplicates: receipt(quality.duplicateSegments), rejected: receipt(quality.rejectedRows), retries: receipt(quality.retryRows),
+  };
+  for (const [id, value] of Object.entries(counts)) byId(id).textContent = fmt(value);
+  if (available && !listening.sessionDataComplete) {
+    byId('sessions').textContent += ' (retained)';
+    byId('delayed-sessions').textContent += ' (retained)';
+  }
+  byId('verified').textContent = fmt(users.verified) + ' verified / ' + fmt(users.total - users.verified) + ' unverified';
+  byId('range-verified').textContent = fmt(selected.verifiedSignups) + ' now verified';
+  byId('range-listeners').textContent = fmt(observed(selected.listeners)) + ' unique listeners';
+  byId('listening-total').textContent = available ? fmtHours(listening.listeningMs) + ' h' : absent;
+  byId('listening-average-note').textContent = formatDuration(listening.averagePerListenerMs) + ' mean per listener';
   byId('listening-average').textContent = formatDuration(listening.averagePerListenerMs);
-  byId('listening-total').textContent = formatDuration(activityAvailable ? listening.listeningMs : null);
   byId('session-average').textContent = formatDuration(listening.averageSessionMs);
-  byId('uptime').textContent = formatDuration(live.uptimeSeconds * 1_000);
-  byId('stickiness').textContent = active.monthly ? percent.format(active.daily / active.monthly) : '—';
-  byId('updated').textContent = 'Updated ' + timeFormat.format(data.generatedAt);
-  byId('activity-note').textContent = activityAvailable
-    ? 'Activity recorded since ' + dayFormat.format(data.activitySinceDay * DAY_MS) + '.'
-    : 'Signup history is available now. Activity starts when updated app installs report.';
-
-  const sessionRows = recentSessions.map((session) => {
-    const row = document.createElement('tr');
-    row.insertCell().textContent = sessionFormat.format(session.startedAt);
-    row.insertCell().textContent = sessionFormat.format(session.endedAt);
-    row.insertCell().textContent = formatDuration(session.listeningMs);
-    const status = row.insertCell();
-    status.textContent = session.late ? 'Delayed' : 'Received';
-    if (session.late) status.className = 'delayed';
-    return row;
-  });
+  byId('uptime').textContent = formatDuration(live.uptimeSeconds * 1000);
+  byId('stickiness').textContent = active.monthly && data.activitySinceDay <= today() - 29 ? percent.format(active.daily / active.monthly) : absent;
+  byId('rolling-coverage').textContent = currentObserved && data.activitySinceDay > today() - 29
+    ? 'Telemetry history covers fewer than 30 dates. The observed rolling counts have incomplete historical coverage; DAU / MAU needs 30 dates.' : '';
+  byId('updated').textContent = 'Updated ' + timeFormat.format(data.generatedAt) + ' UTC';
+  byId('range-summary').textContent = range.from + ' through ' + range.to + ' (UTC, ' + range.days + ' days)' +
+    (range.includesToday ? ' - today is partial' : '') + ' | ' + data.trend.filter(row => row.activityAvailable).length + '/' + range.days + ' dates within observed activity history. Prior dates can change when delayed activity arrives.';
+  byId('activity-note').textContent = data.activitySinceDay === null
+    ? 'Activity collection is awaiting its first report.'
+    : 'Earliest reported activity: ' + isoDay(data.activitySinceDay) + '. Empty dates before then have unavailable telemetry.';
+  byId('first-activity').textContent = data.activitySinceDay === null ? absent : isoDay(data.activitySinceDay);
+  byId('receipt-coverage').textContent = quality.receiptSinceDay === null ? 'Receipt counters are awaiting their first batch.' : 'Receipt counters available from ' + isoDay(quality.receiptSinceDay) + ' UTC.';
+  byId('last-receipt').textContent = quality.lastReceivedAt === null ? absent : timeFormat.format(quality.lastReceivedAt);
+  byId('coverage-note').textContent = available && !listening.sessionDataComplete
+    ? 'Historical session detail is incomplete for ' + fmtHours(listening.missingSessionMs) + ' hours. Session counts and exports include retained detail only; the aggregate listening total includes the available daily history.'
+    : available ? 'Retained session detail reconciles with the daily listening total for observed dates.' : 'No observed listening coverage in the selected period.';
+  for (const key of ['downloaded', 'streamed', 'unknown']) {
+    const ms = listening[key + 'Ms'];
+    const share = listening.listeningMs ? ms / listening.listeningMs : 0;
+    byId(key).textContent = available ? fmtHours(ms) + ' h' + (listening.listeningMs ? ' (' + percent.format(share) + ')' : '') : absent;
+    byId(key + '-bar').style.width = share * 100 + '%';
+  }
+  byId('retention').replaceChildren(...data.retention.map(row => {
+    const tr = tableRow(['D' + row.days, fmt(row.cohort), fmt(row.returned), row.rate === null ? absent : percent.format(row.rate)]);
+    tr.title = row.from ? 'Eligible signup dates ' + row.from + ' through ' + row.to : 'No mature eligible signup dates';
+    return tr;
+  }));
+  byId('daily-rows').replaceChildren(...[...data.trend].reverse().map(row => tableRow([
+    row.date + (row.partial ? ' *' : ''), fmt(row.signups), fmt(row.verifiedSignups), fmt(row.active), fmt(row.listeners),
+    fmtHours(row.listeningMs), fmtHours(row.downloadedMs), fmtHours(row.streamedMs), fmtHours(row.unknownMs),
+    fmt(row.sessionDays), fmt(row.delayedSessionDays), row.activityAvailable ? row.sessionDataComplete ? 'Reconciled' : 'Partial detail' : 'Unavailable',
+  ])));
+  const sessionRows = data.recentSessions.map(session => tableRow([
+    sessionFormat.format(session.startedAt), sessionFormat.format(session.endedAt), formatDuration(session.listeningMs),
+    formatDuration(session.downloadedMs), formatDuration(session.streamedMs), session.late ? 'Delayed update' : 'Received',
+  ]));
   byId('recent-sessions').replaceChildren(...sessionRows);
   byId('session-table').hidden = sessionRows.length === 0;
   byId('sessions-empty').hidden = sessionRows.length > 0;
@@ -177,6 +245,39 @@ function renderDashboard(data) {
   byId('dashboard').hidden = false;
   byId('header-actions').hidden = false;
 }
+
+function downloadFile(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+byId('export-daily').addEventListener('click', () => {
+  if (!snapshot) return;
+  const fields = ['date', 'partial', 'activityAvailable', 'signups', 'verifiedSignups', 'active', 'listeners',
+    'listeningMs', 'downloadedMs', 'streamedMs', 'unknownMs', 'sessionDays', 'delayedSessionDays', 'sessionDataComplete'];
+  const header = ['date_utc', 'partial_day', 'activity_available', 'signups', 'currently_verified_signups', 'active_accounts',
+    'listeners', 'listening_ms', 'downloaded_ms', 'streamed_ms', 'unknown_ms', 'session_days', 'delayed_session_days', 'session_detail_complete', 'snapshot_at_utc'];
+  const csv = [header.join(','), ...snapshot.trend.map(row => fields.map(field => row[field] ?? '').concat(new Date(snapshot.generatedAt).toISOString()).join(','))].join('\r\n');
+  downloadFile(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'nuclear-daily-' + snapshot.range.from + '-' + snapshot.range.to + '.csv');
+});
+byId('export-sessions').addEventListener('click', async () => {
+  if (!snapshot) return;
+  const { from, to } = snapshot.range;
+  byId('export-sessions').disabled = true;
+  try {
+    const response = await fetch('/analytics/export' + rangeQuery({ from, to }), { credentials: 'same-origin', cache: 'no-store' });
+    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error ?? 'Session export failed.');
+    downloadFile(await response.blob(), 'nuclear-sessions-' + from + '-' + to + '.csv');
+  } catch (error) {
+    showMessage('dashboard-error', error.message);
+  } finally {
+    byId('export-sessions').disabled = false;
+  }
+});
 
 function showLogin(message) {
   snapshot = undefined;
@@ -199,15 +300,16 @@ let pendingRefresh = false;
 async function refresh() {
   if (requestInFlight) { pendingRefresh = true; return; }
   const version = sessionVersion;
+  const query = rangeQuery();
   requestInFlight = true;
   byId('refresh').disabled = true;
   try {
-    const data = await request('dashboard');
-    if (version !== sessionVersion) return;
+    const data = await request('dashboard' + query);
+    if (version !== sessionVersion || query !== rangeQuery()) return;
     showMessage('dashboard-error');
     renderDashboard(data);
   } catch (error) {
-    if (version !== sessionVersion) return;
+    if (version !== sessionVersion || query !== rangeQuery()) return;
     if (error.status === 401) showLogin(snapshot ? 'Your session ended. Sign in again.' : '');
     else if (snapshot) showMessage('dashboard-error', error.message + ' Showing the last successful update.');
     else showLogin(error.message);
@@ -330,14 +432,27 @@ byId('logout').addEventListener('click', async () => {
   }
 });
 
-for (const selectedMetric of ['signups', 'active']) {
-  byId('show-' + selectedMetric).addEventListener('click', () => {
-    metric = selectedMetric;
-    byId('show-signups').setAttribute('aria-pressed', String(metric === 'signups'));
-    byId('show-active').setAttribute('aria-pressed', String(metric === 'active'));
-    renderChart();
-  });
+byId('metric').addEventListener('change', () => {
+  metric = byId('metric').value;
+  renderChart();
+});
+byId('preset').addEventListener('change', presetDates);
+for (const id of ['from', 'to']) {
+  byId(id).addEventListener('change', () => { byId('preset').value = 'custom'; });
 }
+byId('range-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const from = byId('from').value;
+  const to = byId('to').value;
+  if (from > to || to > isoDay(today()) || (Date.parse(to) - Date.parse(from)) / DAY_MS >= 366) {
+    showMessage('dashboard-error', 'Choose up to 366 UTC dates ending today or earlier.');
+    return;
+  }
+  appliedRange = { from, to };
+  appliedDays = Number(byId('preset').value) || 0;
+  selectedDay = undefined;
+  void refresh();
+});
 byId('refresh').addEventListener('click', refresh);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && snapshot) void refresh();

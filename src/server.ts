@@ -9,10 +9,12 @@ import express from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 import { analyticsTransport, createAnalyticsRouter } from './analytics.js';
+import { trustedArtworkUrl } from './artwork.js';
 import { authRouter, consumeSocketTicket, onSessionRevoked, requireAuth, verifySessionToken } from './auth.js';
 import { cleanExpiredData, db, getSession, getUserById } from './db.js';
 import { AuthenticationBusyError } from './passwords.js';
 import { createRateLimiter } from './rateLimit.js';
+import { recommendationsRouter } from './recommendations.js';
 import type { ClientMessage, QueueChange, RoomMode, ServerMessage, TrackMeta } from './protocol.js';
 import { createRoom, flushRooms, getRoom, joinRoom, leaveRoom, markRoomDirty, MAX_ROOM_MEMBERS, type Room } from './rooms.js';
 
@@ -23,7 +25,9 @@ const MAX_CONNECTIONS = 1500;
 const MAX_CONNECTIONS_PER_USER = 6;
 const MAX_CONNECTIONS_PER_IP = 30;
 const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
-const ALLOW_LEGACY_WS_TOKEN = process.env.ALLOW_LEGACY_WS_TOKEN !== 'false';
+const ALLOW_LEGACY_WS_TOKEN = process.env.NODE_ENV === 'production'
+  ? process.env.ALLOW_LEGACY_WS_TOKEN === 'true'
+  : process.env.ALLOW_LEGACY_WS_TOKEN !== 'false';
 const upgradeLimiter = createRateLimiter(60_000, 40, 10_000);
 const userMessages = createRateLimiter(10_000, 100, 10_000);
 const roomJoinLimiter = createRateLimiter(60_000, 20, 10_000);
@@ -59,6 +63,7 @@ app.use('/admin', analyticsTransport, (_req, res, next) => {
   next();
 }, express.static(fileURLToPath(new URL('../admin/', import.meta.url))));
 app.use('/auth', authRouter);
+app.use('/recommendations', analyticsTransport, recommendationsRouter);
 app.get('/auth/me', requireAuth, (req, res) => {
   const user = getUserById((req as express.Request & { userId: string }).userId);
   if (!user) {
@@ -186,7 +191,7 @@ function parseClientMessage(raw: unknown): ClientMessage | null {
       return isTrackMeta(raw.track) ? { type: 'add-to-queue', track: {
         id: raw.track.id, title: raw.track.title, artist: raw.track.artist,
         durationMs: raw.track.durationMs || undefined,
-        artwork: raw.track.artwork && /^https:\/\//i.test(raw.track.artwork) ? raw.track.artwork : undefined,
+        artwork: trustedArtworkUrl(raw.track.artwork),
       } } : null;
     case 'remove-from-queue':
       return Number.isInteger(raw.index) ? { type: 'remove-from-queue', index: raw.index as number } : null;
